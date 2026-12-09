@@ -2,4 +2,4 @@
 # Не нужен для работы самого бота, ставится отдельно:
 #   ./venv/bin/pip install -r requirements-cookies.txt
 #   ./venv/bin/playwright install firefox
-playwright==1.65.2
+playwright==1.65.3
