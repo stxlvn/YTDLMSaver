@@ -15,10 +15,13 @@ from src.handlers import download_handlers
 from src.handlers.admin_handlers import register_admin_handlers
 from src.handlers.command_handlers import register_command_handlers
 from src.handlers.download_handlers import register_download_handlers
+from src.handlers.language import register_language_detection
 from src.utils.bot_commands import setup_bot_commands
 from src.utils.i18n import i18n
 
 USER = 7
+NEWCOMER = 8
+GROUP = -100
 CYRILLIC = re.compile(r"[а-яё]", re.IGNORECASE)
 MESSAGE = Message(
     message_id=99, date=datetime.datetime.now(datetime.timezone.utc), chat=Chat(id=USER, type="private")
@@ -66,6 +69,7 @@ def run(monkeypatch, tmp_path):
     session = RecordingSession()
     bot = Bot(token="42:TEST", session=session)
     router = Router()
+    register_language_detection(router)
     register_download_handlers(router, sync_bot=None)
     register_command_handlers(router)
     register_admin_handlers(router)
@@ -92,6 +96,19 @@ def run(monkeypatch, tmp_path):
         asyncio.run(main())
         return session
 
+    def contact(user_id: int, language_code: str | None, text: str = "/help", chat: Chat | None = None) -> str:
+        """The answer to a message from somebody whose Telegram has this language."""
+        session.requests.clear()
+        message = MESSAGE.model_copy(update={
+            "text": text,
+            "chat": chat or Chat(id=user_id, type="private"),
+            "from_user": User(id=user_id, is_bot=False, first_name="Test", language_code=language_code),
+        })
+        asyncio.run(dispatcher.feed_update(bot, Update(update_id=1, message=message)))
+        return session.texts[0]
+
+    feed.contact = contact
+    feed.stats = stats
     feed.manager = manager
     feed.bot = bot
     yield feed
@@ -150,3 +167,49 @@ def test_command_menu_is_set_for_every_language(run):
         for lang in (None, "ru", "en", "es"):
             assert len(menus[scope, lang]) == count
     assert menus["NoneType", "en"][0].description == "Start the bot"
+
+
+@pytest.mark.parametrize(
+    ("language_code", "title"),
+    [("en", "FAQ"), ("en-US", "FAQ"), ("es-419", "Preguntas frecuentes"), ("ru", "Частые вопросы")],
+)
+def test_newcomer_gets_the_language_of_their_telegram(run, monkeypatch, language_code, title):
+    monkeypatch.setattr(i18n, "user_langs", {})
+    assert title in run.contact(NEWCOMER, language_code)
+
+    # It is kept once they have downloads, whatever Telegram says later.
+    run.stats.record_download(NEWCOMER, "video", 1)
+    assert title in run.contact(NEWCOMER, "de")
+
+
+@pytest.mark.parametrize("language_code", ["de", "", None])
+def test_newcomer_with_an_untranslated_language_gets_the_default(run, monkeypatch, language_code):
+    monkeypatch.setattr(i18n, "user_langs", {})
+    assert "Частые вопросы" in run.contact(NEWCOMER, language_code)
+    assert i18n.user_langs == {}
+
+
+def test_known_user_keeps_the_default_language(run, monkeypatch):
+    monkeypatch.setattr(i18n, "user_langs", {})
+    assert "Частые вопросы" in run.contact(USER, "en")
+    assert i18n.user_langs == {}
+
+
+def test_chosen_language_wins_over_telegram(run, monkeypatch):
+    monkeypatch.setattr(i18n, "user_langs", {str(NEWCOMER): "es"})
+    assert "Preguntas frecuentes" in run.contact(NEWCOMER, "en")
+
+
+def test_group_does_not_take_the_language_of_a_member(run, monkeypatch):
+    monkeypatch.setattr(i18n, "user_langs", {})
+    assert "Частые вопросы" in run.contact(NEWCOMER, "en", chat=Chat(id=GROUP, type="supergroup"))
+    assert i18n.user_langs == {}
+
+
+def test_newcomer_is_answered_even_if_the_language_cannot_be_saved(run, monkeypatch):
+    def broken(*_args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(i18n, "user_langs", {})
+    monkeypatch.setattr("src.utils.i18n.write_json_atomic", broken)
+    assert "FAQ" in run.contact(NEWCOMER, "en")

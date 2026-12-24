@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import tempfile
 import threading
 from pathlib import Path
+
+from ..utils.file_utils import write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -24,20 +24,6 @@ def _read_cache_locked() -> dict:
             return json.load(f)
     except (OSError, ValueError):
         return {}
-
-
-def _write_cache_locked(cache: dict) -> None:
-    # Атомарная запись через temp-файл + os.replace: конкурентный читатель
-    # никогда не увидит частично записанный JSON.
-    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(CACHE_FILE), suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False, indent=4)
-        os.replace(tmp_path, CACHE_FILE)
-    except Exception:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        raise
 
 
 def cache_key(task) -> str:
@@ -60,6 +46,6 @@ def remember_file(key: str, entry: dict) -> None:
         while len(cache) > _CACHE_MAX_ENTRIES:
             cache.pop(next(iter(cache)))
         try:
-            _write_cache_locked(cache)
+            write_json_atomic(CACHE_FILE, cache)
         except Exception as exc:
             logger.error("Ошибка сохранения кеша файлов: %s", exc)

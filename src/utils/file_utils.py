@@ -1,6 +1,8 @@
+import json
 import logging
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -9,6 +11,20 @@ logger = logging.getLogger(__name__)
 def sanitize_filename(name):
     bad = '<>:"/\\|?*\n\r\t'
     return "".join("_" if c in bad else c for c in name).strip()
+
+
+def write_json_atomic(path, data) -> None:
+    """Через temp-файл + os.replace: читатель (и бот после сбоя) никогда не
+    увидит частично записанный JSON."""
+    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(path), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def cleanup_old_files(temp_dir):

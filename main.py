@@ -23,6 +23,7 @@ from src.handlers.download_handlers import (
     register_download_handlers,
     set_download_manager,
 )
+from src.handlers.language import register_language_detection
 from src.utils.admin_notifier import notify_admins_async
 from src.utils.aiogram_bot_adapter import AiogramSyncBotAdapter
 from src.utils.bot_commands import setup_bot_commands
@@ -180,6 +181,7 @@ async def run():
         set_download_manager(download_manager)
 
         logger.info("Регистрация aiogram-хендлеров...")
+        register_language_detection(router)
         register_download_handlers(router, sync_bot)
         register_command_handlers(router)
         register_admin_handlers(router)

@@ -7,6 +7,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .file_utils import write_json_atomic
+
 logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -45,8 +47,10 @@ class I18nManager:
         if lang not in self.locales:
             raise ValueError(f"Unknown language: {lang!r}")
         self.user_langs[str(chat_id)] = lang
-        with open(self._lang_file, "w", encoding="utf-8") as f:
-            json.dump(self.user_langs, f, ensure_ascii=False, indent=4)
+        write_json_atomic(self._lang_file, self.user_langs)
+
+    def has_lang(self, chat_id) -> bool:
+        return str(chat_id) in self.user_langs
 
     def get_lang(self, chat_id) -> str:
         lang = self.user_langs.get(str(chat_id), DEFAULT_LANG)
