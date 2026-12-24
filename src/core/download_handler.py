@@ -636,7 +636,9 @@ def _download_and_send_instagram_photos(task, bot, temp_dir):
             pass
 
     clean_url = task.url.split('?')[0]
-    cookie_file = config.COOKIES_FILE
+    # gallery-dl, like yt-dlp, saves its jar back into the file it was given, so
+    # it gets the scratch copy: a killed session must not erase the master login.
+    cookie_file = config.cookie_ydl_opts().get("cookiefile")
 
     def run_gdl(use_cookies):
         gallery_dl_bin = str(Path(sys.executable).with_name("gallery-dl"))
@@ -644,7 +646,7 @@ def _download_and_send_instagram_photos(task, bot, temp_dir):
             gallery_dl_bin,
             "--directory", str(work_dir)
         ]
-        if use_cookies and os.path.exists(cookie_file):
+        if use_cookies and cookie_file:
             cmd.extend(["--cookies", cookie_file])
         cmd.append(clean_url)
         try:

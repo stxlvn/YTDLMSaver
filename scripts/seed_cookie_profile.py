@@ -11,10 +11,11 @@
   возрастных видео).
 
 Профиль(и) потом поддерживает живым ``scripts/refresh_cookies.py``.
-Запускать, когда refresh_cookies.py начал ругаться на "сессия слетела" и
-пришло уведомление в Telegram: пользователь заново экспортирует нужный
-cookies-файл (расширение браузера → ~/Downloads → deploy_cookies.sh), а
-этот скрипт переносит его в профиль.
+Когда сессия слетела и пришло уведомление в Telegram, пользователь заново
+экспортирует нужный cookies-файл (расширение браузера → ~/Downloads), а
+deploy_cookies.sh кладёт его на место и сам запускает этот скрипт. Вручную:
+
+    seed_cookie_profile.py [instagram] [youtube]   # без аргументов — все сайты
 """
 from __future__ import annotations
 
@@ -29,6 +30,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import config  # noqa: E402
+from cookie_file import read_cookies  # noqa: E402
 
 _BASE_PROFILE = Path(
     os.environ.get("COOKIE_PROFILE_DIR", Path.home() / ".cache/ytdlmsaver-cookie-profile")
@@ -47,13 +49,7 @@ _JOBS = [
 
 def _parse_netscape_cookies(path: Path, markers: tuple[str, ...]) -> list[dict]:
     cookies = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip() or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) != 7:
-            continue
-        domain, _inc, cpath, secure, expiry, name, value = parts
+    for domain, _inc, cpath, secure, expiry, name, value in read_cookies(path):
         if not any(m in domain for m in markers):
             continue
         cookie = {
@@ -89,10 +85,11 @@ def _seed(name: str, cookies_file: Path, profile_dir: Path, markers: tuple[str, 
 
 
 def main() -> int:
+    wanted = set(sys.argv[1:]) or {job[0] for job in _JOBS}
     seeded = [
         name
         for name, cookies_file, profile_dir, markers in _JOBS
-        if _seed(name, cookies_file, profile_dir, markers)
+        if name in wanted and _seed(name, cookies_file, profile_dir, markers)
     ]
     if not seeded:
         print("Нечего засевать: ни один cookies-файл не содержит нужных cookies", file=sys.stderr)

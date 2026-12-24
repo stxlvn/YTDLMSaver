@@ -91,7 +91,9 @@ Instagram почти ничего не отдаёт анонимно. Экспо
 Сессию продлевает `scripts/refresh_cookies.py` (cron, раз в 6 ч, headless-Firefox
 через Playwright). Полной автоматики не существует: примерно раз в месяц сессия
 слетает — бот пишет админу в Telegram, нужно заново экспортировать `cookies.txt`
-в `~/Downloads` (≈2 минуты), дальше подхватится само.
+в `~/Downloads` на сервере (≈2 минуты), дальше `deploy_cookies.sh` сам вольёт его
+в общий файл (cookies других сайтов сохраняются) и засеет профиль. Экспорт без
+входа отклоняется и остаётся рядом как `cookies.txt.rejected`.
 
 ```bash
 ./venv/bin/pip install -r requirements-cookies.txt
