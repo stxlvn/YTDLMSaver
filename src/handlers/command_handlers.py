@@ -99,9 +99,8 @@ def register_command_handlers(router: Router):
 
     async def lang_callback(call: CallbackQuery):
         chat_id = call.message.chat.id
-        lang = call.data.removeprefix("setlang_")
-        for target in {call.from_user.id, chat_id}:
-            i18n.set_lang(target, lang)
+        # Только этот чат: выбор в группе не должен менять личный чат нажавшего.
+        i18n.set_lang(chat_id, call.data.removeprefix("setlang_"))
         await edit_rich(call, f"<p>{i18n.get(chat_id, 'lang_changed')}</p>")
         await call.answer()
 

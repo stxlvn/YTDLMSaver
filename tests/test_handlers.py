@@ -107,7 +107,14 @@ def run(monkeypatch, tmp_path):
         asyncio.run(dispatcher.feed_update(bot, Update(update_id=1, message=message)))
         return session.texts[0]
 
+    def press(data: str, chat: Chat) -> None:
+        query = CallbackQuery(
+            id="1", from_user=user, chat_instance="1", message=MESSAGE.model_copy(update={"chat": chat}), data=data
+        )
+        asyncio.run(dispatcher.feed_update(bot, Update(update_id=1, callback_query=query)))
+
     feed.contact = contact
+    feed.press = press
     feed.stats = stats
     feed.manager = manager
     feed.bot = bot
@@ -149,6 +156,12 @@ def test_choosing_a_language_answers_in_it(run):
     assert all(name in offered for name in ("Русский", "English", "Español"))
     assert "español" in changed
     assert "Preguntas frecuentes" in help_text
+
+
+def test_language_chosen_in_a_group_stays_in_the_group(run, monkeypatch):
+    monkeypatch.setattr(i18n, "user_langs", {str(USER): "ru", str(GROUP): "ru"})
+    run.press("setlang_en", chat=Chat(id=GROUP, type="supergroup"))
+    assert i18n.user_langs == {str(USER): "ru", str(GROUP): "en"}
 
 
 def test_cancelling_active_downloads(run):
