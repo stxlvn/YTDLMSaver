@@ -1,19 +1,27 @@
-import shutil
+from __future__ import annotations
+
 import logging
+import shutil
+import subprocess
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 
-def which(cmd: str):
-    return shutil.which(cmd)
+def has_ffmpeg() -> bool:
+    return shutil.which("ffmpeg") is not None
 
 
-def ensure_ffmpeg(auto_download: bool = False) -> bool:
-    # auto_download intentionally ignored: automatic installation is disabled.
-    ffmpeg_path = which("ffmpeg")
-    if ffmpeg_path:
-        logger.info(f"FFmpeg detected: {ffmpeg_path}")
-        return True
+def ffmpeg_ydl_opts() -> dict:
+    """Tell yt-dlp where ffmpeg is, if it is installed."""
+    ffmpeg_path = shutil.which("ffmpeg")
+    return {"ffmpeg_location": str(Path(ffmpeg_path).parent)} if ffmpeg_path else {}
 
-    logger.warning("FFmpeg was not found in PATH.")
-    return False
+
+def run_ffmpeg(args: list[str], timeout: int) -> None:
+    """Run ffmpeg; subprocess.run kills the process when the timeout expires."""
+    completed = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", *args], capture_output=True, timeout=timeout
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr.decode(errors="replace"))

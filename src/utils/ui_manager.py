@@ -1,19 +1,11 @@
 from __future__ import annotations
 
 import html as _html
-from enum import Enum
 
-
-class UITheme(Enum):
-    MODERN = "modern"
-    CLASSIC = "classic"
-    MINIMAL = "minimal"
+from .i18n import i18n
 
 
 class UIManager:
-    def __init__(self, theme=UITheme.MODERN):
-        self.theme = theme
-
     def format_rich_panel(
         self,
         title: str,
@@ -67,7 +59,7 @@ class UIManager:
         elif url is not None:
             attrs = f'type="url" url="{_html.escape(url, quote=True)}"'
         else:
-            raise ValueError("format_rich_button: нужен callback_data или url")
+            raise ValueError("format_rich_button needs callback_data or url")
         if style:
             attrs += f' style="{style}"'
         return f"<tg-button {attrs}>{_html.escape(text)}</tg-button>"
@@ -78,7 +70,7 @@ class UIManager:
         inner = "".join(self.format_rich_button(**b) for b in buttons)
         return f"<tg-button-row{attrs}>{inner}</tg-button-row>"
 
-    def format_description_block(self, description: str | None, *, limit: int = 3500) -> str:
+    def format_description_block(self, chat_id, description: str | None, *, limit: int = 3500) -> str:
         # Полное описание в одном <details> (Rich Messages, без лимита в
         # 1024 символа у caption) - отдельным сообщением после файла, а не
         # разрезанное split_caption на подпись+хвост.
@@ -90,7 +82,8 @@ class UIManager:
         lines = "".join(f"<p>{_html.escape(line)}</p>" for line in text.split("\n") if line.strip())
         if not lines:
             return ""
-        return f"<details><summary>📝 Описание</summary>{lines}</details>"
+        summary = i18n.get(chat_id, "caption_description")
+        return f"<details><summary>{summary}</summary>{lines}</details>"
 
     def create_progress_bar(
         self,
@@ -106,11 +99,8 @@ class UIManager:
         return f"{bar} {percentage}%"
 
 
-_ui_manager = None
+_ui_manager = UIManager()
 
 
-def get_ui_manager(theme=UITheme.MODERN) -> UIManager:
-    global _ui_manager
-    if _ui_manager is None:
-        _ui_manager = UIManager(theme)
+def get_ui_manager() -> UIManager:
     return _ui_manager

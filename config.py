@@ -164,7 +164,6 @@ BOT_API_IS_LOCAL = SETTINGS.bot_api_is_local
 BOT_API_UPLOAD_LIMIT = SETTINGS.bot_api_upload_limit
 COOKIES_FILE = SETTINGS.cookies_file
 YT_COOKIES_FILE = SETTINGS.yt_cookies_file
-DB_NAME = SETTINGS.stats_db_path
 STATS_DB_PATH = SETTINGS.stats_db_path
 ADMIN_IDS = SETTINGS.admin_ids
 LOG_LEVEL = SETTINGS.log_level
@@ -173,16 +172,6 @@ DOWNLOAD_STALL_TIMEOUT_SECONDS = SETTINGS.download_stall_timeout_seconds
 DOWNLOAD_RATE_LIMIT_BYTES = SETTINGS.download_rate_limit_bytes
 GEO_BYPASS_COUNTRY = SETTINGS.geo_bypass_country
 PROXY_URL = SETTINGS.proxy_url
-
-# Конфиг для повторных попыток отправки
-UPLOAD_RETRY_CONFIG = {
-    "max_attempts": 5,
-    "base_delay": 3,
-    "max_delay": 30,
-    "backoff_factor": 2,
-    "jitter": 1,
-}
-UPLOAD_TIMEOUT = 300
 
 
 def _cookiefile_opts(path_str: str) -> dict:

@@ -16,20 +16,11 @@ class DownloadTask:
     progress: float = 0.0
     speed_bytes_per_sec: float = 0.0
     stage: str = "download"
-    file_path: Optional[str] = None
-    file_id: Optional[str] = None
     started_at: Optional[float] = None
     stage_started_at: Optional[float] = None
-    completed_at: Optional[float] = None
     error: Optional[str] = None
     work_dir: Optional[str] = None
     cancel_event: Optional[threading.Event] = None
     reply_to_id: Optional[int] = None
     message_thread_id: Optional[int] = None
     silent_mode: bool = False
-
-    @property
-    def thread_kwargs(self) -> dict:
-        if self.message_thread_id:
-            return {"message_thread_id": self.message_thread_id}
-        return {}

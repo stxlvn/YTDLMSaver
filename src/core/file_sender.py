@@ -6,14 +6,31 @@ import os
 import shutil
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import config
+
 from ..utils.file_utils import sanitize_filename
-from ..utils.message_templates import MessageTemplate
-from .download_support import record_download_success
+from ..utils.message_templates import AUDIO_QUALITY, MessageTemplate, video_quality
+from ..utils.retry_manager import UPLOAD_RETRY, NonRetryableError, retry_operation
+from .download_support import record_download_success, show_status
 
 logger = logging.getLogger(__name__)
+
+_AUDIO_SUFFIXES = {".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac"}
+
+
+@dataclass
+class SentFile:
+    """What Telegram returned for an upload; one instance per call, not shared."""
+
+    file_id: str | None = None
+    media_type: str | None = None
+    width: int | None = None
+    height: int | None = None
+    duration: int | None = None
+    caption_tail: str = ""
 
 
 def _make_upload_progress_callback(task):
@@ -165,213 +182,115 @@ def _is_upload_transport_error(exc: Exception) -> bool:
     return any(marker in error_text for marker in markers)
 
 
-def _extract_file_id(res, attr: str) -> str | None:
-    try:
-        if res and hasattr(res, attr) and getattr(res, attr):
-            return getattr(res, attr).file_id
-        if isinstance(res, dict) and attr in res:
-            return res[attr]['file_id']
-    except Exception:
-        pass
-    return None
+def _extract_file_id(response, media_type: str) -> str | None:
+    return getattr(getattr(response, media_type, None), "file_id", None)
 
 
-def send_file_with_retry(task, file_path, title, bot, thumbnail_path: str = None) -> dict | None:
-    from ..utils.retry_manager import (
-        NonRetryableError,
-        UPLOAD_RETRY_CONFIG,
-        get_smart_retry_manager,
-    )
-
-    retry_manager = get_smart_retry_manager(UPLOAD_RETRY_CONFIG)
-
-    file_extension = Path(file_path).suffix.lower()
-    audio_extensions = [".mp3", ".m4a", ".aac", ".ogg", ".wav", ".flac"]
-    original_title = task.info.get("title") or task.info.get("id") or title or "video"
+def send_file_with_retry(task, file_path: str, bot, thumbnail_path: str | None = None) -> SentFile:
+    suffix = Path(file_path).suffix.lower()
+    title = task.info.get("title") or task.info.get("id") or "video"
     file_size_bytes = os.path.getsize(file_path)
     file_size_mb = file_size_bytes / (1024 * 1024)
-    video_metadata = probe_video_metadata(file_path) or _video_metadata_from_info(task.info)
+    metadata = probe_video_metadata(file_path) or _video_metadata_from_info(task.info)
+    width, height = metadata.get("width"), metadata.get("height")
+    duration = metadata.get("duration") or _video_metadata_from_info(task.info).get("duration")
 
-    # result_holder - обычная локальная переменная замыкания, отдельная на
-    # каждый вызов send_file_with_retry. В отличие от патчинга методов bot
-    # (что было тут раньше), это не разделяемое между параллельными
-    # загрузками состояние, так что гонки нет.
-    result_holder: dict = {}
+    is_audio = task.action == "audio"
+    # Полное описание уходит отдельным Rich-сообщением после файла (без лимита
+    # в 1024 символа у caption, см. format_description_block).
+    caption, caption_tail = MessageTemplate.split_caption(
+        MessageTemplate.format_caption(
+            title, quality=AUDIO_QUALITY if is_audio else video_quality(task.chat_id, width, height)
+        )
+    )
+    sent = SentFile(caption_tail=caption_tail)
+    common = {
+        "reply_to_message_id": task.reply_to_id,
+        "message_thread_id": task.message_thread_id,
+    }
+    length = {"duration": duration} if duration else {}
 
-    def send_as_document(caption):
-        visible_file_name = (
-            f"{sanitize_filename(original_title) or 'video'}"
-            f"{file_extension or '.mp4'}"
-        )
-        logger.debug(
-            "Sending file as document: task_id=%s size=%.1fMB path=%s",
-            task.task_id,
-            file_size_mb,
-            file_path,
-        )
-        res = bot.send_document(
+    def send_as_document():
+        logger.debug("Sending as document: task_id=%s size=%.1fMB path=%s", task.task_id, file_size_mb, file_path)
+        response = bot.send_document(
             task.chat_id,
             file_path,
             caption=caption,
             parse_mode="HTML",
             timeout=600,
-            reply_to_message_id=task.reply_to_id,
-            message_thread_id=task.message_thread_id,
-            visible_file_name=visible_file_name,
+            visible_file_name=f"{sanitize_filename(title) or 'video'}{suffix or '.mp4'}",
             on_progress=_make_upload_progress_callback(task),
+            **common,
         )
-        file_id = _extract_file_id(res, "document")
-        if file_id:
-            result_holder['file_id'] = file_id
-            result_holder['type'] = 'document'
+        sent.file_id, sent.media_type = _extract_file_id(response, "document"), "document"
+
+    def send_as_audio():
+        response = bot.send_audio(
+            task.chat_id,
+            file_path,
+            title=title,
+            performer=task.info.get("uploader"),
+            timeout=300,
+            on_progress=_make_upload_progress_callback(task),
+            **common,
+            **length,
+        )
+        sent.file_id, sent.media_type = _extract_file_id(response, "audio"), "audio"
+
+    def send_as_video():
+        logger.debug(
+            "Sending as video: task_id=%s size=%.1fMB path=%s metadata=%s thumbnail=%s",
+            task.task_id, file_size_mb, file_path, metadata, thumbnail_path,
+        )
+        extras = dict(length)
+        if width and height:
+            extras.update(width=width, height=height)
+        if thumbnail_path and os.path.exists(thumbnail_path):
+            extras["thumbnail"] = thumbnail_path
+
+        response = bot.send_video(
+            task.chat_id,
+            file_path,
+            caption=caption,
+            parse_mode="HTML",
+            supports_streaming=True,
+            timeout=600,
+            on_progress=_make_upload_progress_callback(task),
+            **common,
+            **extras,
+        )
+        sent.file_id, sent.media_type = _extract_file_id(response, "video"), "video"
+        sent.width, sent.height, sent.duration = width, height, duration
 
     def send_operation():
-        duration = video_metadata.get("duration") or task.info.get("duration")
-        safe_duration = int(duration) if isinstance(duration, (int, float)) and duration > 0 else None
-        if task.action == "audio":
-            quality = "MP3 · 192 kbps"
+        if is_audio and suffix in _AUDIO_SUFFIXES:
+            send = send_as_audio
+        elif not is_audio and (config.BOT_API_IS_LOCAL or file_size_bytes <= config.SEND_AS_DOC_LIMIT):
+            send = send_as_video
         else:
-            # Для вертикального видео (Shorts/Reels, высота > ширины) "p"
-            # по конвенции считают по короткой стороне (1080x1920 = "1080p",
-            # а не "1920p") - как и для горизонтального, где короткая сторона
-            # это height.
-            w, h = video_metadata.get("width"), video_metadata.get("height")
-            short_side = min(w, h) if w and h else (h or w)
-            quality = f"{short_side}p · аудио включено" if short_side else None
-        caption_full = MessageTemplate.format_caption(
-            title=original_title,
-            url=task.url,
-            action="audio" if task.action == "audio" else "video",
-            file_size=file_size_mb,
-            chat_id=task.chat_id,
-            quality=quality,
-        )
-        caption, caption_part2 = MessageTemplate.split_caption(caption_full, 1024)
-        if caption_part2:
-            result_holder['part2'] = caption_part2
-        # Полное описание уходит отдельным Rich-сообщением после файла
-        # (без лимита в 1024 символа у caption, см. format_description_block) -
-        # не режем split_caption-ом пополам между подписью и "хвостом".
-        result_holder['description'] = task.info.get("description")
-
-        if task.action == "audio" and file_extension in audio_extensions:
-            audio_kwargs = {}
-            if safe_duration is not None:
-                audio_kwargs["duration"] = safe_duration
-
-            try:
-                res = bot.send_audio(
-                    task.chat_id,
-                    file_path,
-                    title=original_title,
-                    performer=task.info.get("uploader", "Unknown"),
-                    timeout=300,
-                    reply_to_message_id=task.reply_to_id,
-                    message_thread_id=task.message_thread_id,
-                    on_progress=_make_upload_progress_callback(task),
-                    **audio_kwargs,
-                )
-                file_id = _extract_file_id(res, "audio")
-                if file_id:
-                    result_holder['file_id'] = file_id
-                    result_holder['type'] = 'audio'
-            except Exception as exc:
-                if not _is_upload_transport_error(exc):
-                    raise
-                logger.warning(
-                    "Audio upload failed, retrying as document: task_id=%s error=%s",
-                    task.task_id,
-                    exc,
-                )
-                send_as_document(caption)
+            send_as_document()
             return
-
-        if not config.BOT_API_IS_LOCAL and file_size_bytes > config.SEND_AS_DOC_LIMIT:
-            send_as_document(caption)
-            return
-
-        logger.debug(
-            "Sending file as video: task_id=%s size=%.1fMB path=%s metadata=%s",
-            task.task_id,
-            file_size_mb,
-            file_path,
-            video_metadata,
-        )
-        video_kwargs = {}
-        if safe_duration is not None:
-            video_kwargs["duration"] = safe_duration
-        if video_metadata.get("width") and video_metadata.get("height"):
-            video_kwargs["width"] = video_metadata["width"]
-            video_kwargs["height"] = video_metadata["height"]
-        if thumbnail_path and os.path.exists(thumbnail_path):
-            video_kwargs["thumbnail"] = thumbnail_path
-            logger.info(
-                "Thumbnail: task_id=%s передаю в send_video path=%s (%d байт)",
-                task.task_id, thumbnail_path, os.path.getsize(thumbnail_path),
-            )
-        else:
-            logger.info(
-                "Thumbnail: task_id=%s send_video БЕЗ thumbnail (thumbnail_path=%r, exists=%s)",
-                task.task_id, thumbnail_path,
-                os.path.exists(thumbnail_path) if thumbnail_path else None,
-            )
 
         try:
-            res = bot.send_video(
-                task.chat_id,
-                file_path,
-                caption=caption,
-                parse_mode="HTML",
-                supports_streaming=True,
-                timeout=600,
-                reply_to_message_id=task.reply_to_id,
-                message_thread_id=task.message_thread_id,
-                on_progress=_make_upload_progress_callback(task),
-                **video_kwargs,
-            )
-            file_id = _extract_file_id(res, "video")
-            if file_id:
-                result_holder['file_id'] = file_id
-                result_holder['type'] = 'video'
-                if video_metadata.get("width") and video_metadata.get("height"):
-                    result_holder['width'] = video_metadata["width"]
-                    result_holder['height'] = video_metadata["height"]
-                if safe_duration is not None:
-                    result_holder['duration'] = safe_duration
+            send()
         except Exception as exc:
             if not _is_upload_transport_error(exc):
                 raise
-            logger.warning(
-                "Video upload failed, retrying as document: task_id=%s error=%s",
-                task.task_id,
-                exc,
-            )
-            send_as_document(caption)
-
-    def on_retry(attempt, delay):
-        if not task.silent_mode:
-            try:
-                bot.edit_rich_message_text(
-                    f"<p>📤 Отправка файла (попытка {attempt})...</p>"
-                    f"<p>⏱️ Ожидание {delay:.0f} сек</p>",
-                    task.chat_id,
-                    task.message_id,
-                )
-            except Exception:
-                pass
+            logger.warning("Upload failed, retrying as document: task_id=%s error=%s", task.task_id, exc)
+            send_as_document()
 
     try:
-        # No on_failure callback here: handle_download_task's except block
-        # always overwrites this same status message right after we re-raise
-        # below, so an intermediate edit here would just be wasted API calls.
-        retry_manager.retry_operation_smart(
+        retry_operation(
             send_operation,
+            UPLOAD_RETRY,
             operation_id=f"upload_{task.task_id}",
-            on_retry=on_retry,
+            on_retry=lambda attempt, delay: show_status(
+                task, bot, "status_upload_retry", attempt=attempt, delay=f"{delay:.0f}"
+            ),
         )
-        stats_action = "audio" if task.action == "audio" else "video"
-        record_download_success(task.chat_id, action=stats_action, file_size_mb=file_size_mb)
-        return result_holder or None
     except Exception as exc:
         logger.error("Ошибка при отправке файла после всех попыток: %s", exc)
         raise NonRetryableError(f"Upload failed after retries: {exc}") from exc
+
+    record_download_success(task.chat_id, action="audio" if is_audio else "video", file_size_mb=file_size_mb)
+    return sent

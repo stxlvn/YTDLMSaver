@@ -8,32 +8,35 @@ from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (
-    CallbackQuery,
-    InputRichMessage,
-    Message,
-    ReplyParameters,
-)
+from aiogram.types import CallbackQuery, Message
 
 import config
+
 from ..core.user_stats import get_stats_manager
-from ..utils.ui_manager import get_ui_manager
 from ..utils.i18n import i18n
+from ..utils.ui_manager import get_ui_manager
+from .common import delete_or_replace, edit_rich, reply_rich
 
 logger = logging.getLogger(__name__)
 
-def is_admin(user_id: int) -> bool: return user_id in config.ADMIN_IDS
+USER_LIST_LIMIT = 20
 
-class BroadcastStates(StatesGroup): waiting_for_message = State()
+
+def is_admin(event: Message | CallbackQuery) -> bool:
+    return bool(event.from_user and event.from_user.id in config.ADMIN_IDS)
+
+
+class BroadcastStates(StatesGroup):
+    waiting_for_message = State()
+
 
 @dataclass
 class BroadcastPayload:
     kind: str
-    text: str | None = None
+    content: str  # текст сообщения или file_id
     caption: str | None = None
-    file_id: str | None = None
     entities: list | None = None
-    caption_entities: list | None = None
+
 
 def _build_admin_buttons_html(chat_id: int) -> str:
     # Кнопки встроены в тело Rich-сообщения через <tg-button-row>
@@ -51,366 +54,330 @@ def _build_admin_buttons_html(chat_id: int) -> str:
         ])
     )
 
+
 def _build_back_button_html(chat_id: int) -> str:
     ui_manager = get_ui_manager()
     return ui_manager.format_rich_button_row([
         {"text": i18n.get(chat_id, "admin_btn_back"), "callback_data": "admin_back"},
     ])
 
-def _build_broadcast_waiting_button_html(chat_id: int) -> str:
-    ui_manager = get_ui_manager()
-    return ui_manager.format_rich_button_row([
+
+def _panel(chat_id: int, title_key: str, *lines: str, icon: str) -> str:
+    return get_ui_manager().format_rich_panel(i18n.get(chat_id, title_key), list(lines), icon=icon)
+
+
+def _build_broadcast_prompt(chat_id: int) -> str:
+    buttons_html = get_ui_manager().format_rich_button_row([
         {"text": i18n.get(chat_id, "admin_btn_cancel"), "callback_data": "broadcast_cancel", "style": "danger"},
     ])
+    return _panel(chat_id, "admin_bc_title", i18n.get(chat_id, "admin_bc_prompt"), icon="📣") + buttons_html
+
+
+@dataclass(frozen=True)
+class Totals:
+    users: int
+    active: int
+    downloads: int
+    videos: int
+    audios: int
+    other: int
+    failed: int
+    size_mb: float
+
+    @classmethod
+    def of(cls, all_stats: dict) -> Totals:
+        items = all_stats.values()
+        return cls(
+            users=len(items),
+            active=sum(1 for item in items if item.downloads_count > 0),
+            downloads=sum(item.downloads_count for item in items),
+            videos=sum(item.total_videos for item in items),
+            audios=sum(item.total_audios for item in items),
+            other=sum(item.total_other_downloads for item in items),
+            failed=sum(item.failed_downloads for item in items),
+            size_mb=sum(item.total_size_mb for item in items),
+        )
+
+
+def _build_stats_table(chat_id: int, rows: list[tuple[str, object]]) -> str:
+    return get_ui_manager().format_rich_table([(i18n.get(chat_id, key), str(value)) for key, value in rows])
+
 
 def _build_admin_panel_text(chat_id: int) -> str:
-    ui_manager = get_ui_manager()
-    all_stats = get_stats_manager().get_all_stats()
-    total_downloads = sum(item.downloads_count for item in all_stats.values())
-    total_videos = sum(item.total_videos for item in all_stats.values())
-    total_audios = sum(item.total_audios for item in all_stats.values())
-    total_other = sum(item.total_other_downloads for item in all_stats.values())
-    total_failed = sum(item.failed_downloads for item in all_stats.values())
-    total_size = sum(item.total_size_mb for item in all_stats.values())
-
-    table = ui_manager.format_rich_table([
-        (i18n.get(chat_id, "admin_stat_active"), str(len(all_stats))),
-        (i18n.get(chat_id, "admin_stat_total"), str(total_downloads)),
-        (i18n.get(chat_id, "admin_stat_vid"), str(total_videos)),
-        (i18n.get(chat_id, "admin_stat_aud"), str(total_audios)),
-        (i18n.get(chat_id, "admin_stat_other"), str(total_other)),
-        (i18n.get(chat_id, "admin_stat_err"), str(total_failed)),
-        (i18n.get(chat_id, "admin_stat_size"), f"{total_size:.1f} MB"),
+    totals = Totals.of(get_stats_manager().get_all_stats())
+    table = _build_stats_table(chat_id, [
+        ("admin_stat_active", totals.active),
+        ("admin_stat_total", totals.downloads),
+        ("stats_videos", totals.videos),
+        ("stats_audio", totals.audios),
+        ("stats_other", totals.other),
+        ("stats_failed", totals.failed),
+        ("admin_stat_size", f"{totals.size_mb:.1f} MB"),
     ])
-    footer = i18n.get(chat_id, "admin_panel_footer")
-    return f"<h3>🛠️ {i18n.get(chat_id, 'admin_panel_title')}</h3>{table}<footer>{footer}</footer>{_build_admin_buttons_html(chat_id)}"
+    return (
+        f"<h3>🛠️ {i18n.get(chat_id, 'admin_panel_title')}</h3>"
+        f"{table}"
+        f"<footer>{i18n.get(chat_id, 'admin_panel_footer')}</footer>"
+        f"{_build_admin_buttons_html(chat_id)}"
+    )
+
 
 def _build_global_stats_rich(chat_id: int, *, show_back: bool = True) -> str:
-    # Пилот Rich Messages (Bot API 10.1+): реальная <table> вместо
-    # "• label: value" строк - см. core.telegram.org/bots/api#inputrichmessage.
-    ui_manager = get_ui_manager()
     all_stats = get_stats_manager().get_all_stats()
+    totals = Totals.of(all_stats)
+    attempts = totals.downloads + totals.failed
 
-    total_users = len(all_stats)
-    total_downloads = sum(item.downloads_count for item in all_stats.values())
-    total_videos = sum(item.total_videos for item in all_stats.values())
-    total_audios = sum(item.total_audios for item in all_stats.values())
-    total_other = sum(item.total_other_downloads for item in all_stats.values())
-    total_failed = sum(item.failed_downloads for item in all_stats.values())
-    total_size = sum(item.total_size_mb for item in all_stats.values())
-
-    avg_downloads = total_downloads / total_users if total_users else 0
-    avg_size = total_size / total_downloads if total_downloads else 0
-    active_users = sum(1 for item in all_stats.values() if item.downloads_count > 0)
-    attempts = total_downloads + total_failed
-    success_rate = (total_downloads / attempts * 100) if attempts else 0
-
-    table = ui_manager.format_rich_table([
-        (i18n.get(chat_id, "admin_stat_users"), str(total_users)),
-        (i18n.get(chat_id, "admin_stat_active"), str(active_users)),
-        (i18n.get(chat_id, "admin_stat_total"), str(total_downloads)),
-        (i18n.get(chat_id, "admin_ul_vid"), str(total_videos)),
-        (i18n.get(chat_id, "admin_ul_aud"), str(total_audios)),
-        (i18n.get(chat_id, "admin_ul_other"), str(total_other)),
-        (i18n.get(chat_id, "admin_stat_err"), str(total_failed)),
-        (i18n.get(chat_id, "admin_stat_success"), f"{success_rate:.1f}%"),
-        (i18n.get(chat_id, "admin_stat_size"), f"{total_size:.1f} MB"),
-        (i18n.get(chat_id, "admin_stat_avg_size"), f"{avg_size:.2f} MB"),
-        (i18n.get(chat_id, "admin_stat_avg_dl"), f"{avg_downloads:.1f}"),
+    table = _build_stats_table(chat_id, [
+        ("admin_stat_users", totals.users),
+        ("admin_stat_active", totals.active),
+        ("admin_stat_total", totals.downloads),
+        ("stats_videos", totals.videos),
+        ("stats_audio", totals.audios),
+        ("stats_other", totals.other),
+        ("stats_failed", totals.failed),
+        ("stats_success", f"{totals.downloads / attempts * 100 if attempts else 0:.1f}%"),
+        ("admin_stat_size", f"{totals.size_mb:.1f} MB"),
+        ("admin_stat_avg_size", f"{totals.size_mb / totals.downloads if totals.downloads else 0:.2f} MB"),
+        ("admin_stat_avg_dl", f"{totals.downloads / totals.users if totals.users else 0:.1f}"),
     ])
 
-    top_users = sorted(all_stats.items(), key=lambda i: i[1].downloads_count, reverse=True)[:5]
-    if not top_users:
-        top_block = f"<p>{i18n.get(chat_id, 'admin_no_users')}</p>"
-    else:
+    # get_all_stats() уже отсортирован по числу загрузок.
+    top_users = list(all_stats.items())[:5]
+    if top_users:
         items = "".join(
-            f"<li>ID {uid}: {i18n.get(chat_id, 'admin_dl_count', c=stats.downloads_count)}</li>"
+            f"<li>{i18n.get(chat_id, 'admin_top_user', uid=uid, count=stats.downloads_count)}</li>"
             for uid, stats in top_users
         )
         top_block = f"<ol>{items}</ol>"
+    else:
+        top_block = f"<p>{i18n.get(chat_id, 'admin_no_users')}</p>"
 
-    title = i18n.get(chat_id, "admin_btn_stats").replace('📊 ', '')
     return (
-        f"<h3>📊 {title}</h3>"
+        f"<h3>📊 {i18n.get(chat_id, 'admin_stats_title')}</h3>"
         f"{table}"
         f"<h3>{i18n.get(chat_id, 'admin_top_users')}</h3>"
         f"{top_block}"
         f"{_build_back_button_html(chat_id) if show_back else ''}"
     )
 
+
 def _build_user_list_text(chat_id: int) -> str:
     ui_manager = get_ui_manager()
-    all_stats = get_stats_manager().get_all_stats()
-    user_list = sorted(all_stats.items(), key=lambda i: i[1].downloads_count, reverse=True)
+    users = list(get_stats_manager().get_all_stats().items())
     title = i18n.get(chat_id, "admin_users_title")
 
-    if not user_list:
-        return ui_manager.format_rich_panel(title, [i18n.get(chat_id, "admin_db_empty")], icon="👥") + _build_back_button_html(chat_id)
+    if not users:
+        panel = ui_manager.format_rich_panel(title, [i18n.get(chat_id, "admin_no_users")], icon="👥")
+        return panel + _build_back_button_html(chat_id)
 
-    header = ("ID", f"{i18n.get(chat_id, 'admin_ul_dl')} / {i18n.get(chat_id, 'admin_ul_vid')} / {i18n.get(chat_id, 'admin_ul_aud')} / {i18n.get(chat_id, 'admin_ul_other')} / {i18n.get(chat_id, 'admin_ul_size')}")
+    columns = ("stats_dl_count", "stats_videos", "stats_audio", "stats_other", "stats_size")
+    header = ("ID", " / ".join(i18n.get(chat_id, key) for key in columns))
     rows = [
         (
             str(uid),
             f"{stats.downloads_count} / {stats.total_videos} / {stats.total_audios} / {stats.total_other_downloads} / {stats.total_size_mb:.1f} MB",
         )
-        for uid, stats in user_list[:20]
+        for uid, stats in users[:USER_LIST_LIMIT]
     ]
-    table = ui_manager.format_rich_table(rows, header=header)
-    html_content = f"<h3>👥 {title}</h3>{table}"
-    if len(user_list) > 20:
-        html_content += f"<p>{i18n.get(chat_id, 'admin_and_more', c=len(user_list) - 20)}</p>"
-    html_content += _build_back_button_html(chat_id)
-    return html_content
+    text = f"<h3>👥 {title}</h3>{ui_manager.format_rich_table(rows, header=header)}"
+    if len(users) > USER_LIST_LIMIT:
+        text += f"<p>{i18n.get(chat_id, 'admin_and_more', count=len(users) - USER_LIST_LIMIT)}</p>"
+    return text + _build_back_button_html(chat_id)
+
 
 def _extract_broadcast_payload(message: Message) -> BroadcastPayload | None:
     if message.text:
-        return BroadcastPayload(
-            kind="text",
-            text=message.text,
-            entities=list(message.entities or []),
-        )
+        return BroadcastPayload("text", message.text, entities=list(message.entities or []))
 
-    if message.photo:
-        return BroadcastPayload(
-            kind="photo",
-            file_id=message.photo[-1].file_id,
-            caption=message.caption,
-            caption_entities=list(message.caption_entities or []),
-        )
-
-    if message.video:
-        return BroadcastPayload(
-            kind="video",
-            file_id=message.video.file_id,
-            caption=message.caption,
-            caption_entities=list(message.caption_entities or []),
-        )
-
-    if message.document:
-        return BroadcastPayload(
-            kind="document",
-            file_id=message.document.file_id,
-            caption=message.caption,
-            caption_entities=list(message.caption_entities or []),
-        )
-
-    if message.audio:
-        return BroadcastPayload(
-            kind="audio",
-            file_id=message.audio.file_id,
-            caption=message.caption,
-            caption_entities=list(message.caption_entities or []),
-        )
-
+    media = {
+        "photo": message.photo[-1] if message.photo else None,
+        "video": message.video,
+        "document": message.document,
+        "audio": message.audio,
+    }
+    for kind, item in media.items():
+        if item:
+            return BroadcastPayload(kind, item.file_id, message.caption, list(message.caption_entities or []))
     return None
+
 
 async def _send_broadcast_payload(bot: Bot, user_id: int, payload: BroadcastPayload):
     if payload.kind == "text":
-        await bot.send_message(user_id, payload.text or "", entities=payload.entities)
+        await bot.send_message(user_id, payload.content, entities=payload.entities)
         return
 
-    if payload.kind == "photo":
-        await bot.send_photo(
-            user_id,
-            payload.file_id,
-            caption=payload.caption,
-            caption_entities=payload.caption_entities,
-        )
-        return
+    send = {
+        "photo": bot.send_photo,
+        "video": bot.send_video,
+        "document": bot.send_document,
+        "audio": bot.send_audio,
+    }[payload.kind]
+    await send(user_id, payload.content, caption=payload.caption, caption_entities=payload.entities)
 
-    if payload.kind == "video":
-        await bot.send_video(
-            user_id,
-            payload.file_id,
-            caption=payload.caption,
-            caption_entities=payload.caption_entities,
-        )
-        return
 
-    if payload.kind == "document":
-        await bot.send_document(
-            user_id,
-            payload.file_id,
-            caption=payload.caption,
-            caption_entities=payload.caption_entities,
-        )
-        return
+async def _broadcast(bot: Bot, user_ids: list[int], payload: BroadcastPayload, on_progress) -> tuple[int, int]:
+    """Send the payload to everyone; returns how many were sent and failed."""
+    sent = failed = 0
+    for index, uid in enumerate(user_ids, start=1):
+        try:
+            try:
+                await _send_broadcast_payload(bot, uid, payload)
+            except TelegramRetryAfter as exc:
+                # Telegram's own flood-control backoff, not a real failure -
+                # wait it out and retry this user once before giving up.
+                await asyncio.sleep(exc.retry_after)
+                await _send_broadcast_payload(bot, uid, payload)
+            sent += 1
+            # ~20 msg/s держит нас ниже общего лимита Bot API (30/s) и не
+            # долбит один и тот же чат чаще раза в секунду.
+            await asyncio.sleep(0.05)
+        except TelegramForbiddenError:
+            failed += 1  # пользователь заблокировал бота - ожидаемо, не логируем
+        except Exception as exc:
+            failed += 1
+            logger.warning("Рассылка: не удалось отправить %s: %s", uid, exc)
+        if index % 10 == 0 or index == len(user_ids):
+            await on_progress(sent, failed)
+    return sent, failed
 
-    if payload.kind == "audio":
-        await bot.send_audio(
-            user_id,
-            payload.file_id,
-            caption=payload.caption,
-            caption_entities=payload.caption_entities,
-        )
-        return
-
-    raise ValueError(f"Unsupported broadcast payload kind: {payload.kind}")
 
 def register_admin_handlers(router: Router):
     ui_manager = get_ui_manager()
     broadcast_cache: dict[int, dict] = {}
 
-    async def _reply_rich(message: Message, html_content: str, **kwargs):
-        rich = InputRichMessage(html=html_content)
-        return await message.bot.send_rich_message(
-            message.chat.id, rich, reply_parameters=ReplyParameters(message_id=message.message_id), **kwargs
-        )
-
     async def admin_command(message: Message, state: FSMContext):
-        if not message.from_user or not is_admin(message.from_user.id): return
-        chat_id = message.chat.id
+        if not is_admin(message): return
         await state.clear()
-        await _reply_rich(message, _build_admin_panel_text(chat_id))
+        await reply_rich(message, _build_admin_panel_text(message.chat.id))
 
     async def broadcast_command(message: Message, state: FSMContext):
-        if not message.from_user or not is_admin(message.from_user.id): return
-        chat_id = message.chat.id
+        if not is_admin(message): return
         await state.set_state(BroadcastStates.waiting_for_message)
         await state.update_data(from_panel=False)
-        await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_title"), [i18n.get(chat_id, "admin_bc_prompt")], icon="📣") + _build_broadcast_waiting_button_html(chat_id))
+        await reply_rich(message, _build_broadcast_prompt(message.chat.id))
 
     async def process_broadcast_message(message: Message, state: FSMContext):
-        if not message.from_user or not is_admin(message.from_user.id): return
+        if not is_admin(message): return
         chat_id = message.chat.id
         from_panel = (await state.get_data()).get("from_panel", False)
         payload = _extract_broadcast_payload(message)
         if payload is None:
-            return await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_err_title"), [i18n.get(chat_id, "admin_bc_err_desc")], icon="⚠️"))
+            return await reply_rich(
+                message, _panel(chat_id, "admin_bc_err_title", i18n.get(chat_id, "admin_bc_err_desc"), icon="⚠️")
+            )
 
-        user_ids = list(get_stats_manager().get_all_stats().keys())
-        if not user_ids:
-            await state.clear()
-            return await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_no_users"), [i18n.get(chat_id, "admin_bc_no_users_desc")], icon="📣"))
-
-        broadcast_cache[message.from_user.id] = {"payload": payload, "user_ids": user_ids, "total": len(user_ids), "from_panel": from_panel}
         await state.clear()
+        user_ids = list(get_stats_manager().get_all_stats())
+        if not user_ids:
+            return await reply_rich(
+                message, _panel(chat_id, "admin_bc_no_users", i18n.get(chat_id, "admin_bc_no_users_desc"), icon="📣")
+            )
 
+        broadcast_cache[message.from_user.id] = {"payload": payload, "user_ids": user_ids, "from_panel": from_panel}
         buttons_html = ui_manager.format_rich_button_row([
             {"text": i18n.get(chat_id, "admin_btn_yes"), "callback_data": "broadcast_confirm", "style": "success"},
             {"text": i18n.get(chat_id, "admin_btn_cancel"), "callback_data": "broadcast_cancel", "style": "danger"},
         ])
-        await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_confirm"), [i18n.get(chat_id, "admin_bc_receivers", c=len(user_ids)), i18n.get(chat_id, "admin_bc_continue")], icon="📣") + buttons_html)
+        await reply_rich(message, _panel(
+            chat_id,
+            "admin_bc_confirm",
+            i18n.get(chat_id, "admin_bc_receivers", count=len(user_ids)),
+            i18n.get(chat_id, "admin_bc_continue"),
+            icon="📣",
+        ) + buttons_html)
 
     async def stats_global_command(message: Message):
-        if not message.from_user or not is_admin(message.from_user.id): return
+        if not is_admin(message): return
         # Прямая команда - открыта не из /admin, возвращаться в панель некуда.
-        rich = InputRichMessage(html=_build_global_stats_rich(message.chat.id, show_back=False))
-        await message.bot.send_rich_message(
-            message.chat.id, rich, reply_parameters=ReplyParameters(message_id=message.message_id)
-        )
+        await reply_rich(message, _build_global_stats_rich(message.chat.id, show_back=False))
 
     async def callback_admin_stats_global(call: CallbackQuery):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
-        chat_id = call.message.chat.id
+        if not is_admin(call) or not call.message: return
         await call.answer()
-        rich = InputRichMessage(html=_build_global_stats_rich(chat_id))
-        await call.message.edit_text(rich_message=rich)
+        await edit_rich(call, _build_global_stats_rich(call.message.chat.id))
 
     async def callback_admin_broadcast(call: CallbackQuery, state: FSMContext):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
-        chat_id = call.message.chat.id
+        if not is_admin(call) or not call.message: return
         await state.set_state(BroadcastStates.waiting_for_message)
         await state.update_data(from_panel=True)
         await call.answer()
-        html_content = ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_title"), [i18n.get(chat_id, "admin_bc_prompt")], icon="📣") + _build_broadcast_waiting_button_html(chat_id)
-        await call.message.edit_text(rich_message=InputRichMessage(html=html_content))
+        await edit_rich(call, _build_broadcast_prompt(call.message.chat.id))
 
     async def callback_admin_user_list(call: CallbackQuery):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
-        chat_id = call.message.chat.id
+        if not is_admin(call) or not call.message: return
         await call.answer()
-        await call.message.edit_text(rich_message=InputRichMessage(html=_build_user_list_text(chat_id)))
+        await edit_rich(call, _build_user_list_text(call.message.chat.id))
 
     async def callback_admin_clear_db(call: CallbackQuery):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
+        if not is_admin(call) or not call.message: return
         chat_id = call.message.chat.id
         await call.answer()
         buttons_html = ui_manager.format_rich_button_row([
             {"text": i18n.get(chat_id, "admin_btn_yes_clear"), "callback_data": "admin_clear_confirm", "style": "danger"},
             {"text": i18n.get(chat_id, "admin_btn_cancel"), "callback_data": "admin_back"},
         ])
-        html_content = ui_manager.format_rich_panel(i18n.get(chat_id, "admin_clear_title"), [i18n.get(chat_id, "admin_clear_q1"), i18n.get(chat_id, "admin_clear_q2")], icon="⚠️") + buttons_html
-        await call.message.edit_text(rich_message=InputRichMessage(html=html_content))
+        await edit_rich(call, _panel(
+            chat_id,
+            "admin_clear_title",
+            i18n.get(chat_id, "admin_clear_q1"),
+            i18n.get(chat_id, "admin_clear_q2"),
+            icon="⚠️",
+        ) + buttons_html)
 
     async def callback_admin_clear_confirm(call: CallbackQuery):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
+        if not is_admin(call) or not call.message: return
         chat_id = call.message.chat.id
         get_stats_manager().clear_all_stats()
         await call.answer(i18n.get(chat_id, "admin_clear_done"))
-        html_content = ui_manager.format_rich_panel(i18n.get(chat_id, "admin_clear_done"), [i18n.get(chat_id, "admin_clear_success")], icon="✅") + _build_back_button_html(chat_id)
-        await call.message.edit_text(rich_message=InputRichMessage(html=html_content))
+        await edit_rich(
+            call,
+            _panel(chat_id, "admin_clear_done", i18n.get(chat_id, "admin_clear_success"), icon="✅")
+            + _build_back_button_html(chat_id),
+        )
 
     async def callback_broadcast_confirm(call: CallbackQuery, bot: Bot):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
+        if not is_admin(call) or not call.message: return
         chat_id = call.message.chat.id
-        data = broadcast_cache.get(call.from_user.id)
+        data = broadcast_cache.pop(call.from_user.id, None)
         if not data: return await call.answer(i18n.get(chat_id, "admin_bc_not_found"), show_alert=True)
         await call.answer()
+        user_ids = data["user_ids"]
 
-        payload, user_ids, total_users = data["payload"], data["user_ids"], data["total"]
-        from_panel = data.get("from_panel", False)
-        await call.message.edit_text(rich_message=InputRichMessage(html=ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_started"), [i18n.get(chat_id, "admin_bc_sent", s=0, t=total_users), i18n.get(chat_id, "admin_bc_err_count", e=0)], icon="📣")))
+        def report(title_key: str, sent: int, failed: int, icon: str) -> str:
+            return _panel(
+                chat_id,
+                title_key,
+                i18n.get(chat_id, "admin_bc_sent", sent=sent, total=len(user_ids)),
+                i18n.get(chat_id, "admin_bc_failed", count=failed),
+                icon=icon,
+            )
 
-        sent = failed = 0
-        for index, uid in enumerate(user_ids, start=1):
+        async def show_progress(sent: int, failed: int) -> None:
             try:
-                await _send_broadcast_payload(bot, uid, payload)
-                sent += 1
-            except TelegramRetryAfter as exc:
-                # Telegram's own flood-control backoff, not a real failure -
-                # wait it out and retry this user once before giving up.
-                await asyncio.sleep(exc.retry_after)
-                try:
-                    await _send_broadcast_payload(bot, uid, payload)
-                    sent += 1
-                except Exception as retry_exc:
-                    failed += 1
-                    logger.warning("Рассылка: не удалось отправить %s после retry_after: %s", uid, retry_exc)
-            except TelegramForbiddenError:
-                failed += 1  # пользователь заблокировал бота - ожидаемо, не логируем
+                await edit_rich(call, report("admin_bc_progress", sent, failed, "📣"))
             except Exception as exc:
-                failed += 1
-                logger.warning("Рассылка: не удалось отправить %s: %s", uid, exc)
-            else:
-                # ~20 msg/s держит нас ниже общего лимита Bot API (30/s) и не
-                # долбит один и тот же чат чаще раза в секунду.
-                await asyncio.sleep(0.05)
-            if index % 10 == 0 or index == total_users:
-                try: await call.message.edit_text(rich_message=InputRichMessage(html=ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_progress"), [i18n.get(chat_id, "admin_bc_sent", s=sent, t=total_users), i18n.get(chat_id, "admin_bc_err_count", e=failed)], icon="📣")))
-                except Exception: pass
+                logger.debug("Рассылка: не удалось обновить прогресс: %s", exc)
 
-        broadcast_cache.pop(call.from_user.id, None)
-        html_content = ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_finished"), [i18n.get(chat_id, "admin_bc_success_count", s=sent, t=total_users), i18n.get(chat_id, "admin_bc_err_count", e=failed)], icon="✅")
-        if from_panel:
-            html_content += _build_back_button_html(chat_id)
-        await call.message.edit_text(rich_message=InputRichMessage(html=html_content))
+        await edit_rich(call, report("admin_bc_started", 0, 0, "📣"))
+        sent, failed = await _broadcast(bot, user_ids, data["payload"], show_progress)
+        back_button = _build_back_button_html(chat_id) if data["from_panel"] else ""
+        await edit_rich(call, report("admin_bc_finished", sent, failed, "✅") + back_button)
 
     async def callback_broadcast_cancel(call: CallbackQuery, state: FSMContext):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
-        chat_id = call.message.chat.id
+        if not is_admin(call) or not call.message: return
         await state.clear()
         broadcast_cache.pop(call.from_user.id, None)
-        await call.answer(i18n.get(chat_id, "admin_bc_cancelled"))
+        title = i18n.get(call.message.chat.id, "admin_bc_cancelled")
+        await call.answer(title)
         # Отмена - тупиковое действие, не навигация: сообщение удаляется
         # вместо показа экрана "отменено" с кнопкой "Назад" в никуда.
-        try:
-            await call.message.delete()
-        except Exception:
-            # Сообщение может быть недоступно и для edit тоже (например,
-            # слишком старое) - тогда просто молча сдаёмся, не роняя хендлер.
-            try:
-                html_content = ui_manager.format_rich_panel(i18n.get(chat_id, "admin_bc_cancelled").replace(".", ""), icon="✕")
-                await call.message.edit_text(rich_message=InputRichMessage(html=html_content))
-            except Exception:
-                pass
+        await delete_or_replace(call, title)
 
     async def callback_admin_back(call: CallbackQuery, state: FSMContext):
-        if not call.from_user or not is_admin(call.from_user.id) or not call.message: return
-        chat_id = call.message.chat.id
+        if not is_admin(call) or not call.message: return
         await state.clear()
         await call.answer()
-        await call.message.edit_text(rich_message=InputRichMessage(html=_build_admin_panel_text(chat_id)))
+        await edit_rich(call, _build_admin_panel_text(call.message.chat.id))
 
     router.message.register(admin_command, Command("admin"))
     router.message.register(broadcast_command, Command("broadcast"))

@@ -1,25 +1,23 @@
 from __future__ import annotations
 
 import config
-from ..utils.message_templates import ErrorMessages
+
+from ..utils.errors import UserFacingError
+
+_MB = 1024 * 1024
 
 
-def build_file_size_limit_error(file_size_bytes: int) -> str | None:
-    effective_limit = min(config.MAX_FILE_SIZE, config.BOT_API_UPLOAD_LIMIT)
-    if file_size_bytes <= effective_limit:
-        return None
-
-    size_mb = effective_limit / (1024 * 1024)
-    if config.BOT_API_UPLOAD_LIMIT < config.MAX_FILE_SIZE:
-        return (
-            f"{ErrorMessages.FILE_SIZE_LIMIT}\n\n"
-            f"Текущий Bot API принимает файлы до {size_mb:.0f} MB. "
-            "Для отправки до 2000 MB нужен локальный telegram-bot-api "
-            "и BOT_API_BASE_URL. Без root/Docker оставьте облачный Bot API "
-            "и ограничьте размер файлов до 50 MB."
+def ensure_file_fits(file_size_bytes: int) -> None:
+    """Raise if the Bot API in use would refuse a file of this size."""
+    limit = min(config.MAX_FILE_SIZE, config.BOT_API_UPLOAD_LIMIT)
+    if file_size_bytes > limit:
+        raise UserFacingError(
+            "err_file_limit",
+            hint="hint_fit_limit",
+            detail=f"File is too big: {file_size_bytes} bytes, limit {limit}",
+            size=f"{file_size_bytes / _MB:.0f}",
+            limit=f"{limit / _MB:.0f}",
         )
-
-    return f"{ErrorMessages.FILE_SIZE_LIMIT}\n\nТехнический лимит отправки: {size_mb:.0f} MB."
 
 
 def collect_playlist_entries(info: dict) -> list[dict]:

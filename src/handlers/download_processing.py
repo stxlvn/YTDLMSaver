@@ -2,10 +2,15 @@ from __future__ import annotations
 import html
 import logging
 import re
+
 import config
+
 from ..core.access import collect_playlist_entries
-from ..utils.ui_manager import get_ui_manager
+from ..core.video_info import fetch_video_info_result, run_ydl_with_geo_fallback
+from ..utils.errors import describe_error, describe_link_error
 from ..utils.i18n import i18n
+from ..utils.message_templates import rich_paragraphs
+from ..utils.ui_manager import get_ui_manager
 
 logger = logging.getLogger(__name__)
 
@@ -47,46 +52,6 @@ def _safe_edit_rich_message_text(bot, html_content: str, chat_id: int, message_i
         return False
 
 
-def _build_info_error_text(error: str | None) -> str:
-    ui_manager = get_ui_manager()
-    error_text = (error or "").lower()
-
-    if "instagram" in error_text and (
-        "empty media response" in error_text
-        or "login" in error_text
-        or "cookies" in error_text
-        or "not accessible" in error_text
-    ):
-        return ui_manager.format_rich_panel(
-            "Instagram ограничил доступ",
-            [
-                "Не удалось получить медиа без актуальных cookies.",
-                "Обновите cookies.txt на сервере или проверьте, что пост открыт без входа в браузере.",
-            ],
-            icon="❌",
-        )
-
-    if "private" in error_text:
-        return ui_manager.format_rich_panel(
-            "Приватное видео",
-            ["У бота нет доступа к этому видео."],
-            icon="❌",
-        )
-
-    if "unsupported url" in error_text or "not a valid url" in error_text:
-        return ui_manager.format_rich_panel(
-            "Ссылка не поддерживается",
-            ["Отправьте прямую ссылку на видео с поддерживаемой платформы."],
-            icon="❌",
-        )
-
-    return ui_manager.format_rich_panel(
-        "Не удалось прочитать ссылку",
-        ["Проверьте доступность видео и отправьте ссылку еще раз."],
-        icon="❌",
-    )
-
-
 def queue_playlist_downloads(
     *,
     download_manager,
@@ -121,14 +86,12 @@ def queue_playlist_downloads(
     return queued
 
 
-def build_playlist_queued_text(info: dict, queued_count: int) -> str:
-    ui_manager = get_ui_manager()
-    playlist_title = html.escape(info.get("title") or "Плейлист")
-    return ui_manager.format_rich_panel(
-        playlist_title,
+def build_playlist_queued_text(chat_id: int, info: dict, queued_count: int) -> str:
+    return get_ui_manager().format_rich_panel(
+        html.escape(info.get("title") or i18n.get(chat_id, "playlist_untitled")),
         [
-            f"Видео в очереди: {queued_count} · качество максимальное доступное",
-            "Файлы будут приходить по мере готовности.",
+            i18n.get(chat_id, "playlist_queued", count=queued_count),
+            i18n.get(chat_id, "playlist_wait"),
         ],
         icon="🎶",
     )
@@ -140,23 +103,6 @@ def handle_group_download(url: str, chat_id: int, message_id: int, download_mana
         return
 
     try:
-        from ..core.tiktok_photo_handler import is_tiktok_photo_url
-
-        if is_tiktok_photo_url(url):
-            download_manager.add_task(
-                url=url,
-                chat_id=chat_id,
-                message_id=message_id,
-                info={"title": "TikTok photo", "duration": None},
-                action="tiktok_photo",
-                reply_to_id=message_id,
-                message_thread_id=message_thread_id,
-                silent_mode=True,
-            )
-            return
-
-        from ..core.video_info import run_ydl_with_geo_fallback
-
         ydl_opts = {
             "quiet": True,
             "no_warnings": True,
@@ -178,7 +124,6 @@ def handle_group_download(url: str, chat_id: int, message_id: int, download_mana
             return
 
         if info.get("_type") == "playlist":
-            playlist_entries = collect_playlist_entries(info)
             queue_playlist_downloads(
                 download_manager=download_manager,
                 chat_id=chat_id,
@@ -227,20 +172,18 @@ def extract_video_info(
         return
 
     try:
-        from ..core.video_info import fetch_video_info_result
-
         info, info_error = fetch_video_info_result(url)
         if not info:
+            title, lines = describe_link_error(info_error, chat_id)
             _safe_edit_rich_message_text(
                 bot,
-                _build_info_error_text(info_error),
+                ui_manager.format_rich_panel(title, lines, icon="❌"),
                 chat_id,
                 status_message_id,
             )
             return
 
         if info.get("_type") == "playlist":
-            playlist_entries = collect_playlist_entries(info)
             queued_count = queue_playlist_downloads(
                 download_manager=download_manager,
                 chat_id=chat_id,
@@ -254,7 +197,7 @@ def extract_video_info(
             if queued_count == 0:
                 _safe_edit_rich_message_text(
                     bot,
-                    "<p>🎶 Не удалось извлечь элементы плейлиста.</p>",
+                    f"<p>{i18n.get(chat_id, 'playlist_empty')}</p>",
                     chat_id,
                     status_message_id,
                 )
@@ -262,7 +205,7 @@ def extract_video_info(
 
             _safe_edit_rich_message_text(
                 bot,
-                build_playlist_queued_text(info, queued_count),
+                build_playlist_queued_text(chat_id, info, queued_count),
                 chat_id,
                 status_message_id,
             )
@@ -284,10 +227,10 @@ def extract_video_info(
         }
 
         buttons_html = build_download_markup(user_message_id, info, resolutions)
-        title = html.escape(info.get('title') or 'video')
+        title = html.escape(info.get('title') or i18n.get(chat_id, 'untitled_video'))
         meta_parts = [part for part in (_format_duration(info.get('duration')), info.get('extractor_key')) if part]
         meta_line = html.escape(" · ".join(meta_parts)) if meta_parts else i18n.get(chat_id, "status_found_desc")
-        description_html = ui_manager.format_description_block(info.get('description'))
+        description_html = ui_manager.format_description_block(chat_id, info.get('description'))
         _safe_edit_rich_message_text(
             bot,
             ui_manager.format_rich_panel(title, [meta_line]) + description_html + buttons_html,
@@ -295,15 +238,10 @@ def extract_video_info(
             status_message_id,
         )
     except Exception as exc:
-        error_text = str(exc)
-        if "Unsupported URL" in error_text:
-            try: bot.delete_message(chat_id, status_message_id)
-            except Exception: pass
-        else:
-            _safe_edit_rich_message_text(
-                bot,
-                ui_manager.format_rich_panel(i18n.get(chat_id, "status_processing_err"), [html.escape(error_text)], icon="❌"),
-                chat_id,
-                status_message_id,
-            )
-            logger.error("Ошибка extract_video_info: %s", exc)
+        logger.exception("Ошибка extract_video_info: %s", exc)
+        _safe_edit_rich_message_text(
+            bot,
+            f"<h3>❌ {i18n.get(chat_id, 'status_processing_err')}</h3>" + rich_paragraphs(describe_error(exc, chat_id)),
+            chat_id,
+            status_message_id,
+        )

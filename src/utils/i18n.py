@@ -1,61 +1,71 @@
+"""Interface texts: locales.json holds every string a user can see."""
+from __future__ import annotations
+
 import json
+import logging
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LANG_FILE = str(_PROJECT_ROOT / "user_langs.json")
 LOCALES_FILE = str(_PROJECT_ROOT / "locales.json")
+DEFAULT_LANG = "ru"
 
-DEFAULT_LOCALES = {
-    "ru": {
-        "welcome": "Скачиваю видео, аудио, превью и медиа по ссылке.\n\nКак начать:\n1. Отправьте ссылку.\n2. Выберите формат.\n3. Получите файл.",
-        "help": "Личные сообщения:\n1. Отправьте ссылку.\n2. Дождитесь меню выбора качества.\n\nПлатформы: YouTube, TikTok, Instagram и др.",
-        "stats": "Ваша статистика",
-        "lang_changed": "🇷🇺 Язык успешно изменен на Русский!",
-        "choose_lang": "🌍 Выберите язык интерфейса:"
-    },
-    "en": {
-        "welcome": "Downloading video, audio, and media via link.\n\nHow to start:\n1. Send a link.\n2. Choose format.\n3. Get your file.",
-        "help": "Direct messages:\n1. Send a link.\n2. Wait for the quality menu.\n\nPlatforms: YouTube, TikTok, Instagram, etc.",
-        "stats": "Your statistics",
-        "lang_changed": "🇬🇧 Language successfully changed to English!",
-        "choose_lang": "🌍 Choose interface language:"
-    }
-}
+
+@dataclass(frozen=True)
+class Text:
+    """A locales.json key that is translated later, once the reader is known."""
+
+    key: str
+    params: dict = field(default_factory=dict)
+
+    def render(self, chat_id) -> str:
+        return i18n.get(chat_id, self.key, **self.params)
+
 
 class I18nManager:
-    def __init__(self):
-        self.user_langs = {}
-        self.locales = {}
-        self.load_data()
+    def __init__(self, locales_file: str = LOCALES_FILE, lang_file: str = LANG_FILE):
+        self._lang_file = lang_file
+        with open(locales_file, "r", encoding="utf-8") as f:
+            self.locales: dict[str, dict[str, str]] = json.load(f)
 
-    def load_data(self):
-        if not os.path.exists(LOCALES_FILE):
-            with open(LOCALES_FILE, 'w', encoding='utf-8') as f:
-                json.dump(DEFAULT_LOCALES, f, ensure_ascii=False, indent=4)
-        with open(LOCALES_FILE, 'r', encoding='utf-8') as f:
-            self.locales = json.load(f)
-
-        if os.path.exists(LANG_FILE):
-            with open(LANG_FILE, 'r', encoding='utf-8') as f:
+        self.user_langs: dict[str, str] = {}
+        if os.path.exists(lang_file):
+            with open(lang_file, "r", encoding="utf-8") as f:
                 self.user_langs = json.load(f)
 
-    def save_langs(self):
-        with open(LANG_FILE, 'w', encoding='utf-8') as f:
+    @property
+    def languages(self) -> tuple[str, ...]:
+        return tuple(self.locales)
+
+    def set_lang(self, chat_id, lang: str) -> None:
+        if lang not in self.locales:
+            raise ValueError(f"Unknown language: {lang!r}")
+        self.user_langs[str(chat_id)] = lang
+        with open(self._lang_file, "w", encoding="utf-8") as f:
             json.dump(self.user_langs, f, ensure_ascii=False, indent=4)
 
-    def set_lang(self, user_id, lang_code):
-        self.user_langs[str(user_id)] = lang_code
-        self.save_langs()
+    def get_lang(self, chat_id) -> str:
+        lang = self.user_langs.get(str(chat_id), DEFAULT_LANG)
+        return lang if lang in self.locales else DEFAULT_LANG
 
-    def get_lang(self, user_id):
-        return self.user_langs.get(str(user_id), "ru")
-
-    def get(self, user_id, key, **kwargs):
-        lang = self.get_lang(user_id)
-        text = self.locales.get(lang, self.locales.get("ru", {})).get(key, key)
-        for k, v in kwargs.items():
-            text = text.replace(f"{{{k}}}", str(v))
+    # Positional-only, so that a text may have its own {chat_id} or {key}.
+    def translate(self, lang: str, key: str, /, **params) -> str:
+        text = self.locales.get(lang, {}).get(key)
+        if text is None:
+            text = self.locales[DEFAULT_LANG].get(key)
+        if text is None:
+            logger.error("В locales.json нет ключа %s", key)
+            return key
+        for name, value in params.items():
+            text = text.replace(f"{{{name}}}", str(value))
         return text
+
+    def get(self, chat_id, key: str, /, **params) -> str:
+        return self.translate(self.get_lang(chat_id), key, **params)
+
 
 i18n = I18nManager()

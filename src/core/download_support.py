@@ -1,97 +1,93 @@
+"""Small helpers shared by everything that downloads and sends files."""
+from __future__ import annotations
+
 import logging
-import time
-import re
 from pathlib import Path
+
 from ..utils.i18n import i18n
+from ..utils.message_templates import rich_paragraphs
+from ..utils.ui_manager import get_ui_manager
 from .user_stats import get_stats_manager
 
 logger = logging.getLogger(__name__)
 
 
-class UserFacingError(Exception):
-    """Raised with an already-localized, ready-to-show message.
-
-    handle_download_task must send str(exc) to the user as-is instead of
-    running it through ErrorMessages.get_user_message: that classifier matches
-    English keywords ("private", "blocked", ...) against the error text, but
-    messages raised here are already translated - a Russian message contains
-    none of those keywords and falls through to a generic "unknown error",
-    while the English text can accidentally match an unrelated keyword (e.g.
-    "the post is deleted, private, or cookies need updating" matches "private"
-    and gets reported as "this video is private", even when the real cause was
-    gallery-dl timing out against Instagram).
-    """
-
-
-def strip_ansi(text):
-    ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
-    return ansi_escape.sub('', str(text))
-
-def format_file_size(size_bytes):
-    if size_bytes is None: return "0 B"
-    for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+def format_file_size(size_bytes: float | None) -> str:
+    if size_bytes is None:
+        return "0 B"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
         if size_bytes < 1024.0:
             return f"{size_bytes:.2f} {unit}"
         size_bytes /= 1024.0
     return f"{size_bytes:.2f} PB"
 
-def record_download_success(chat_id, action=None, file_size_mb=None):
+
+# --- Сообщение о статусе. В группах (silent_mode) его нет, а в личке оно
+# вторично: если Telegram не дал его обновить, загрузка всё равно идёт дальше.
+
+def show_message(task, bot, text: str) -> None:
+    if task.silent_mode:
+        return
+    try:
+        bot.edit_rich_message_text(rich_paragraphs(text), task.chat_id, task.message_id)
+    except Exception as exc:
+        logger.debug("Не удалось обновить статус задачи %s: %s", task.task_id, exc)
+
+
+def show_status(task, bot, key: str, /, **params) -> None:
+    show_message(task, bot, i18n.get(task.chat_id, key, **params))
+
+
+def delete_status(task, bot) -> None:
+    if task.silent_mode:
+        return
+    try:
+        bot.delete_message(task.chat_id, task.message_id)
+    except Exception as exc:
+        logger.debug("Не удалось удалить статус задачи %s: %s", task.task_id, exc)
+
+
+def send_extra_text(task, bot, caption_tail: str = "", description: str | None = None) -> None:
+    """What did not fit into the caption: its tail and the full description."""
+    blocks = [
+        f"<p>{caption_tail}</p>" if caption_tail else "",
+        get_ui_manager().format_description_block(task.chat_id, description),
+    ]
+    for block in filter(None, blocks):
+        try:
+            bot.send_rich_message(task.chat_id, block, message_thread_id=task.message_thread_id)
+        except Exception as exc:
+            logger.warning("Не удалось отправить описание задачи %s: %s", task.task_id, exc)
+
+
+def record_download_success(chat_id, action=None, file_size_mb=0.0) -> None:
     try:
         get_stats_manager().record_download(chat_id, action=action, file_size_mb=file_size_mb)
     except Exception as exc:
         logger.error("Ошибка при записи статистики загрузки: %s", exc)
 
-def record_failed_download(chat_id):
+
+def record_failed_download(chat_id) -> None:
     try:
         get_stats_manager().record_failed_download(chat_id)
     except Exception as exc:
         logger.error("Ошибка при записи неуспешной загрузки: %s", exc)
-def describe_work_dir(work_dir):
+
+
+def ensure_task_work_dir(task, temp_dir) -> Path:
+    # Папка своя у каждой задачи: видео одного плейлиста делят message_id.
+    # handle_download_task удаляет её по task.work_dir, чем бы ни кончилось.
+    work_dir = Path(temp_dir) / f"{task.chat_id}_{task.task_id}"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    task.work_dir = str(work_dir)
+    return work_dir
+
+
+def describe_work_dir(work_dir: Path) -> str:
     if not work_dir.exists():
         return "<missing>"
-    items = sorted(path.name for path in work_dir.iterdir())
-    return ", ".join(items) if items else "<empty>"
-def ensure_task_work_dir(task, temp_dir):
-    work_dir = Path(temp_dir) / f"{task.chat_id}_{task.message_id}"
-    work_dir.mkdir(parents=True, exist_ok=True)
-    return work_dir
-def find_completed_files(work_dir): return [p for p in work_dir.glob('*') if p.is_file() and not p.name.startswith('.')]
+    return ", ".join(sorted(path.name for path in work_dir.iterdir())) or "<empty>"
 
-class ProgressHook:
-    def __init__(self, task, bot):
-        self.task = task
-        self.bot = bot
-        self.last_update = 0
-        self.last_text = ""
 
-    def __call__(self, d):
-        if d['status'] == 'downloading':
-            now = time.time()
-            if now - self.last_update < 4:
-                return
-            
-            downloaded = strip_ansi(d.get('_percent_str', '0%'))
-            speed = strip_ansi(d.get('_speed_str', 'N/A'))
-            eta = strip_ansi(d.get('_eta_str', 'N/A'))
-            
-            # Используем i18n для получения текста
-            new_text = (
-                f"{i18n.get(self.task.chat_id, 'progress_downloading', percent=downloaded)}\n"
-                f"{i18n.get(self.task.chat_id, 'progress_speed', speed=speed)}\n"
-                f"{i18n.get(self.task.chat_id, 'progress_eta', eta=eta)}"
-            )
-            
-            if new_text == self.last_text:
-                return
-            
-            try:
-                self.bot.edit_message_text(
-                    chat_id=self.task.chat_id,
-                    message_id=self.task.message_id,
-                    text=new_text,
-                    parse_mode="HTML"
-                )
-                self.last_update = now
-                self.last_text = new_text
-            except Exception:
-                pass
+def find_completed_files(work_dir: Path) -> list[Path]:
+    return [path for path in work_dir.glob("*") if path.is_file() and not path.name.startswith(".")]

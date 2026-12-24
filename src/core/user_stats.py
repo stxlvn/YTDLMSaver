@@ -24,19 +24,6 @@ class UserStats:
         self.first_download_date = None
         self.last_download_date = None
 
-    def to_dict(self):
-        return {
-            "user_id": self.user_id,
-            "downloads_count": self.downloads_count,
-            "total_videos": self.total_videos,
-            "total_audios": self.total_audios,
-            "total_other_downloads": self.total_other_downloads,
-            "failed_downloads": self.failed_downloads,
-            "total_size_mb": round(self.total_size_mb, 2),
-            "first_download_date": self.first_download_date,
-            "last_download_date": self.last_download_date,
-        }
-
     @classmethod
     def from_dict(cls, data):
         stats = cls(int(data["user_id"]))
@@ -263,8 +250,3 @@ def get_stats_manager():
     if _stats_manager is None:
         _stats_manager = UserStatsManager()
     return _stats_manager
-
-
-def set_stats_manager(manager):
-    global _stats_manager
-    _stats_manager = manager

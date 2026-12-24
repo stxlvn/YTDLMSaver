@@ -5,9 +5,15 @@ import requests
 
 import config
 
+from ..utils.errors import UserFacingError
+
 logger = logging.getLogger(__name__)
 
 TIKWM_API_URL = "https://www.tikwm.com/api/"
+
+
+class TikWMError(RuntimeError):
+    """TikWM answered, but not with the post."""
 
 
 def _tikwm_proxies() -> dict | None:
@@ -53,46 +59,37 @@ def _tikwm_lookup(url: str) -> dict:
         # Нестабильность самого tikwm.com (например, пустой ответ или HTML
         # вместо JSON под нагрузкой/WAF-блоком) - без этого голый
         # JSONDecodeError без статуса и тела ничего не говорит в логах.
-        raise ValueError(f"TikWM вернул не-JSON ответ (HTTP {response.status_code})")
+        raise TikWMError(f"TikWM returned a non-JSON answer (HTTP {response.status_code})")
     if data.get("code") != 0 or "data" not in data:
-        msg = data.get("msg", "Неизвестная ошибка API")
-        logger.error(f"TikWM API Error: {msg}")
-        raise ValueError(f"API отклонил запрос: {msg}")
+        raise TikWMError(f"TikWM rejected the request: {data.get('msg') or 'no reason given'}")
     return data["data"]
 
 
 def download_tiktok_photos(url: str, work_dir: Path) -> list[Path]:
-    logger.info(f"Запрос фото TikTok через TikWM API: {url}")
-
+    logger.info("Запрос фото TikTok через TikWM API: %s", url)
     try:
-        data = _tikwm_lookup(url)
-        images = data.get("images", [])
+        images = _tikwm_lookup(url).get("images") or []
+    except (TikWMError, requests.RequestException) as exc:
+        raise UserFacingError("err_tiktok_photos", detail=str(exc)) from exc
+    if not images:
+        raise UserFacingError("err_tiktok_no_photos", detail="the TikTok post has no images")
 
-        if not images:
-            raise ValueError("В этом посте нет фотографий (возможно, это видео).")
+    downloaded_paths = []
+    for index, image_url in enumerate(images):
+        try:
+            response = requests.get(image_url, timeout=15, proxies=_tikwm_proxies())
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            logger.warning("Не удалось скачать одно из фото (%s): %s", image_url, exc)
+            continue
+        file_path = work_dir / f"tiktok_photo_{index:02d}.jpg"
+        file_path.write_bytes(response.content)
+        downloaded_paths.append(file_path)
 
-        downloaded_paths = []
-
-        for idx, img_url in enumerate(images):
-            try:
-                img_res = requests.get(img_url, timeout=15, proxies=_tikwm_proxies())
-                if img_res.status_code == 200:
-                    file_path = work_dir / f"tiktok_photo_{idx:02d}.jpg"
-                    with open(file_path, "wb") as f:
-                        f.write(img_res.content)
-                    downloaded_paths.append(file_path)
-            except Exception as e:
-                logger.warning(f"Не удалось скачать одно из фото ({img_url}): {e}")
-
-        if downloaded_paths:
-            logger.info(f"Успешно скачано {len(downloaded_paths)} фото через API.")
-            return downloaded_paths
-        else:
-            raise ValueError("Не удалось сохранить ни одного изображения на диск.")
-
-    except Exception as e:
-        logger.error(f"Критическая ошибка при скачивании фото: {e}")
-        raise RuntimeError(f"Не удалось получить доступ к TikTok: {str(e)}")
+    if not downloaded_paths:
+        raise UserFacingError("err_tiktok_photos", detail="none of the TikTok images could be downloaded")
+    logger.info("Успешно скачано %s фото через API.", len(downloaded_paths))
+    return downloaded_paths
 
 
 def download_tiktok_video(url: str, work_dir: Path) -> tuple[Path, dict]:
@@ -105,7 +102,7 @@ def download_tiktok_video(url: str, work_dir: Path) -> tuple[Path, dict]:
     data = _tikwm_lookup(url)
     video_url = data.get("hdplay") or data.get("play") or data.get("wmplay")
     if not video_url:
-        raise ValueError("TikWM не вернул ссылку на видео (возможно, это фото-пост).")
+        raise TikWMError("TikWM returned no video link (it may be a photo post)")
 
     response = requests.get(video_url, timeout=60, proxies=_tikwm_proxies(), stream=True)
     response.raise_for_status()

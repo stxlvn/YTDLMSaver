@@ -3,7 +3,6 @@ import threading
 from types import SimpleNamespace
 
 from src.core.download_manager import DownloadManager
-from src.core.models import DownloadTask
 from src.handlers.download_handlers import _topic_id
 from src.utils.aiogram_bot_adapter import AiogramSyncBotAdapter
 
@@ -14,11 +13,6 @@ def test_topic_id_only_for_real_forum_topics():
     assert _topic_id(SimpleNamespace(is_topic_message=None, message_thread_id=None)) is None
     # reply-thread in a non-forum group carries message_thread_id but is not a topic
     assert _topic_id(SimpleNamespace(is_topic_message=None, message_thread_id=123)) is None
-
-
-def test_task_thread_kwargs():
-    assert DownloadTask(message_thread_id=42).thread_kwargs == {"message_thread_id": 42}
-    assert DownloadTask().thread_kwargs == {}
 
 
 def test_add_task_propagates_thread_id():

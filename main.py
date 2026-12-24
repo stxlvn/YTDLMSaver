@@ -8,14 +8,13 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import config
 from aiogram import Bot, Dispatcher, Router
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand, BotCommandScopeChat, InputRichMessage
 
+import config
 from src.core.download_manager import DownloadManager
 from src.core.user_stats import get_stats_manager
 from src.handlers.admin_handlers import register_admin_handlers
@@ -24,9 +23,12 @@ from src.handlers.download_handlers import (
     register_download_handlers,
     set_download_manager,
 )
+from src.utils.admin_notifier import notify_admins_async
 from src.utils.aiogram_bot_adapter import AiogramSyncBotAdapter
-from src.utils.ffmpeg_handler import ensure_ffmpeg
+from src.utils.bot_commands import setup_bot_commands
+from src.utils.ffmpeg_handler import has_ffmpeg
 from src.utils.file_utils import cleanup_old_files, ensure_temp_dir
+from src.utils.i18n import DEFAULT_LANG, Text, i18n
 from src.utils.telegram_bot_wrapper import TelegramBotWrapper
 
 
@@ -75,59 +77,19 @@ async def ensure_bot_api_available(bot: Bot, settings: config.Settings):
     except TelegramNetworkError as exc:
         if settings.bot_api_base_url:
             raise RuntimeError(
-                "Локальный Telegram Bot API недоступен по адресу "
-                f"{settings.bot_api_base_url}. Запустите локальный "
-                "telegram-bot-api любым доступным способом или уберите "
-                "BOT_API_BASE_URL из .env, чтобы вернуться к облачному "
-                "Bot API с лимитом 50 MB."
+                f"The local Telegram Bot API at {settings.bot_api_base_url} is unavailable. "
+                "Start telegram-bot-api, or remove BOT_API_BASE_URL from .env to use "
+                "the cloud Bot API with its 50 MB limit."
             ) from exc
         raise
 
 
-async def setup_bot_commands(bot, BotCommand, BotCommandScopeChat):
-    commands = [
-        BotCommand(command="start", description="Запустить бота"),
-        BotCommand(command="help", description="Помощь и инструкция"),
-        BotCommand(command="status", description="Статус текущих загрузок"),
-        BotCommand(command="stats", description="Ваша статистика"),
-        BotCommand(command="cancel", description="Отменить текущую загрузку"),
-    ]
-    admin_commands = [
-        BotCommand(command="admin", description="Панель администратора"),
-        BotCommand(command="broadcast", description="Рассылка пользователям"),
-        BotCommand(command="stats_global", description="Глобальная статистика"),
-    ]
-
-    await bot.set_my_commands(commands)
-
-    for admin_id in config.ADMIN_IDS:
-        try:
-            await bot.set_my_commands(
-                commands + admin_commands,
-                scope=BotCommandScopeChat(chat_id=admin_id),
-            )
-        except Exception as exc:
-            logger.debug("Не удалось установить команды для админа %s: %s", admin_id, exc)
-
-
-async def notify_admins_async(bot, text: str):
-    rich = InputRichMessage(html=f"<p>{text}</p>")
-    for admin_id in config.ADMIN_IDS:
-        try:
-            await bot.send_rich_message(admin_id, rich)
-        except Exception as exc:
-            logger.error("Не удалось уведомить администратора %s: %s", admin_id, exc)
-
-
-def check_instagram_cookies(cookies_file: str, max_age_days: int = 25) -> str | None:
-    """Вернуть текст предупреждения, если Instagram-cookies отсутствуют или
+def check_instagram_cookies(cookies_file: str, max_age_days: int = 25) -> Text | None:
+    """Предупреждение для админов, если Instagram-cookies отсутствуют или
     устарели; иначе None. YouTube тут ни при чём — он работает без cookies."""
     path = Path(cookies_file)
     if not path.is_file() or path.stat().st_size == 0:
-        return (
-            "⚠️ [ReSave] cookies.txt отсутствует — скачивание из Instagram работать не будет.\n"
-            "Экспортируй cookies и положи в ~/Downloads/cookies.txt (см. README)."
-        )
+        return Text("alert_cookies_missing")
 
     newest_expiry = 0
     has_instagram = False
@@ -142,21 +104,20 @@ def check_instagram_cookies(cookies_file: str, max_age_days: int = 25) -> str | 
             newest_expiry = max(newest_expiry, int(parts[4]))
 
     if not has_instagram:
-        return (
-            "⚠️ [ReSave] в cookies.txt нет Instagram-cookies — Instagram-загрузки недоступны.\n"
-            "Обнови cookies.txt (см. README)."
-        )
+        return Text("alert_cookies_no_instagram")
 
     now = time.time()
     if newest_expiry and newest_expiry < now:
-        return "⚠️ [ReSave] Instagram-cookies просрочены — нужен ре-логин (см. README)."
+        return Text("alert_cookies_expired")
     file_age_days = (now - path.stat().st_mtime) / 86400
     if file_age_days > max_age_days:
-        return (
-            f"⚠️ [ReSave] cookies.txt не обновлялся {file_age_days:.0f} дн. "
-            "Если Instagram начнёт отказывать — обнови cookies.txt (см. README)."
-        )
+        return Text("alert_cookies_stale", {"days": f"{file_age_days:.0f}"})
     return None
+
+
+async def alert_admins(bot: Bot, alert: Text) -> None:
+    logger.warning(i18n.translate(DEFAULT_LANG, alert.key, **alert.params))
+    await notify_admins_async(bot, alert)
 
 
 async def run():
@@ -168,7 +129,6 @@ async def run():
     logger.info("Инициализация менеджера загрузок...")
     download_manager = DownloadManager(
         max_concurrent_downloads=settings.max_concurrent_downloads,
-        max_retries=3,
     )
 
     logger.info("Инициализация менеджера статистики...")
@@ -209,18 +169,12 @@ async def run():
         )
 
         logger.info("Проверка FFmpeg...")
-        if not ensure_ffmpeg(auto_download=False):
-            warning_text = (
-                "FFmpeg не найден на сервере. "
-                "Функции конвертации (GIF/аудио) могут быть недоступны."
-            )
-            logger.warning(warning_text)
-            await notify_admins_async(bot, f"⚠️ [YTDLMSaver] {warning_text}")
+        if not has_ffmpeg():
+            await alert_admins(bot, Text("alert_ffmpeg_missing"))
 
-        cookies_warning = check_instagram_cookies(settings.cookies_file)
-        if cookies_warning:
-            logger.warning(cookies_warning)
-            await notify_admins_async(bot, cookies_warning)
+        cookies_alert = check_instagram_cookies(settings.cookies_file)
+        if cookies_alert:
+            await alert_admins(bot, cookies_alert)
 
         download_manager.set_bot(sync_bot)
         set_download_manager(download_manager)
@@ -231,7 +185,7 @@ async def run():
         register_admin_handlers(router)
         dispatcher.include_router(router)
 
-        await setup_bot_commands(bot, BotCommand, BotCommandScopeChat)
+        await setup_bot_commands(bot)
 
         logger.info("=" * 50)
         logger.info("YTDLMSaver запущен")

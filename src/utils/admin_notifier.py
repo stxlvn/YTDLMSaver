@@ -1,18 +1,29 @@
 import logging
-from typing import Optional
+
+from aiogram import Bot
+from aiogram.types import InputRichMessage
 
 import config
+
+from .i18n import Text
+from .message_templates import rich_paragraphs
 
 logger = logging.getLogger(__name__)
 
 
-def notify_admins(bot, text: Optional[str]) -> None:
-    if bot is None or not text:
-        return
-
-    html_content = "".join(f"<p>{line}</p>" for line in text.split("\n") if line)
+def notify_admins(bot, text: Text) -> None:
+    """Alert from a worker thread, through the synchronous bot adapter."""
     for admin_id in config.ADMIN_IDS:
         try:
-            bot.send_rich_message(admin_id, html_content)
+            bot.send_rich_message(admin_id, rich_paragraphs(text.render(admin_id)))
         except Exception as exc:
-            logger.error(f"Failed to notify admin {admin_id}: {exc}")
+            logger.error("Не удалось уведомить администратора %s: %s", admin_id, exc)
+
+
+async def notify_admins_async(bot: Bot, text: Text) -> None:
+    for admin_id in config.ADMIN_IDS:
+        rich = InputRichMessage(html=rich_paragraphs(text.render(admin_id)))
+        try:
+            await bot.send_rich_message(admin_id, rich)
+        except Exception as exc:
+            logger.error("Не удалось уведомить администратора %s: %s", admin_id, exc)

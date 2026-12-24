@@ -191,10 +191,11 @@ curl -s 127.0.0.1:4416/ping        # жив ли провайдер PO-токе�
 ```
 main.py                  точка входа
 config.py                чтение .env
+locales.json             все тексты интерфейса: ru, en, es
 src/
   handlers/              приём сообщений, кнопки, админ-команды
   core/                  очередь, загрузка (yt-dlp), отправка в Telegram
-  utils/                 адаптер aiogram, i18n, шаблоны сообщений, ретраи
+  utils/                 адаптер aiogram, i18n, ошибки, шаблоны сообщений, ретраи
 scripts/                 keep-alive cookies, деплой-хелперы
 deploy/                  systemd-юниты
 tests/                   pytest
@@ -210,6 +211,11 @@ Git-ignored в рантайме: `cookies.txt`, `yt_cookies.txt`, `database.db`
 ```bash
 ./venv/bin/python -m pytest tests/ -q
 ```
+
+Тексты для пользователя живут только в `locales.json`, в коде — ключи:
+`i18n.get(chat_id, "ключ")` или `UserFacingError("err_…")` для ошибок. Новый язык —
+это ещё один раздел с тем же набором ключей: он сам появится в `/lang` и в меню
+команд. Тесты не пропустят непереведённый ключ, лишний ключ или русский текст в коде.
 
 CI (`.github/workflows/ci.yml`) на каждый push и PR: компиляция, `pytest`,
 `pip-audit`.

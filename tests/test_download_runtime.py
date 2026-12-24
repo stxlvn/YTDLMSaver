@@ -1,14 +1,14 @@
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 import config
 
-from src.core import download_handler
-from src.core.download_handler import (
-    DownloadVariant,
-    _base_ydl_params,
-    _download_with_timeout,
-)
+from src.core import ytdl_runner
+from src.core.formats import DownloadVariant
+from src.core.ytdl_runner import _base_ydl_params, _download_with_timeout
+from src.utils.errors import DownloadCancelledError
 
 
 def _task():
@@ -62,7 +62,7 @@ def test_download_runs_inline_and_reports_progress(monkeypatch):
             hook({"status": "downloading", "filename": "video.mp4", "downloaded_bytes": 50, "total_bytes": 100})
             hook({"status": "finished", "filename": "video.mp4", "total_bytes": 100})
 
-    monkeypatch.setattr(download_handler.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYoutubeDL)
     task = _task()
 
     _download_with_timeout("https://example.com/video", {}, 60, task)
@@ -94,7 +94,7 @@ def test_combined_progress_across_video_and_audio_streams_is_monotonic(monkeypat
             observed_ratios.append(task.progress)
 
     observed_ratios = []
-    monkeypatch.setattr(download_handler.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYoutubeDL)
     task = _task()
 
     _download_with_timeout("https://example.com/video", {}, 60, task)
@@ -127,8 +127,8 @@ def test_stall_timeout_not_triggered_when_total_bytes_is_unknown(monkeypatch):
             hook({"status": "finished", "filename": "live.ts"})
 
     clock = {"now": 1000.0}
-    monkeypatch.setattr(download_handler.yt_dlp, "YoutubeDL", FakeYoutubeDL)
-    monkeypatch.setattr(download_handler.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(ytdl_runner.time, "monotonic", lambda: clock["now"])
     task = _task()
 
     _download_with_timeout("https://example.com/live", {}, 10_000, task)
@@ -148,13 +148,9 @@ def test_cancelled_inline_download_stops_from_progress_hook(monkeypatch):
         def download(self, _urls):
             self.params["progress_hooks"][0]({"status": "downloading"})
 
-    monkeypatch.setattr(download_handler.yt_dlp, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYoutubeDL)
     task = _task()
     task.cancel_event.set()
 
-    try:
+    with pytest.raises(DownloadCancelledError):
         _download_with_timeout("https://example.com/video", {}, 60, task)
-    except RuntimeError as exc:
-        assert "отменена" in str(exc)
-    else:
-        raise AssertionError("cancelled download must stop")

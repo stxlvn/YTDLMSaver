@@ -1,4 +1,3 @@
-from ..utils.i18n import i18n
 import html
 import logging
 import queue
@@ -6,20 +5,23 @@ import threading
 import time
 
 import config
+
+from ..utils.i18n import i18n
+from ..utils.ui_manager import get_ui_manager
+from .download_handler import handle_download_task
 from .download_support import format_file_size
 from .models import DownloadTask
-from ..utils.ui_manager import get_ui_manager
 
 logger = logging.getLogger(__name__)
 
+_STATUS_INTERVAL = 2
+
 
 class DownloadManager:
-    def __init__(self, max_concurrent_downloads=3, max_retries=3):
+    def __init__(self, max_concurrent_downloads=3):
         self.tasks = {}
         self.task_queue = queue.Queue()
         self.max_concurrent_downloads = max_concurrent_downloads
-        self.max_retries = max_retries
-        self.active_count = 0
         self.lock = threading.Lock()
         self.worker_threads = []
         self.status_thread = None
@@ -44,16 +46,13 @@ class DownloadManager:
         self.status_thread = threading.Thread(target=self._status_updater, daemon=True)
         self.status_thread.start()
 
-    def get_user_task_count(self, chat_id):
-        if chat_id <= 0:
-            return 0
-
+    def active_tasks(self, chat_id) -> list[DownloadTask]:
         with self.lock:
-            return sum(
-                1
+            return [
+                task
                 for task in self.tasks.values()
                 if task.chat_id == chat_id and task.status in {"pending", "downloading"}
-            )
+            ]
 
     def add_task(
         self,
@@ -86,26 +85,21 @@ class DownloadManager:
 
         return task.task_id
 
-    def cancel_task(self, task_id):
+    def cancel_task(self, task_id) -> bool:
         with self.lock:
-            if task_id in self.tasks:
-                task = self.tasks[task_id]
-                task.cancel_event.set()
-                task.status = "cancelled"
-                return True
-        return False
+            task = self.tasks.get(task_id)
+            if task is None:
+                return False
+            task.cancel_event.set()
+            task.status = "cancelled"
+            return True
 
-    def get_task(self, task_id):
-        with self.lock:
-            return self.tasks.get(task_id)
+    def cancel_all(self, chat_id) -> int:
+        return sum(self.cancel_task(task.task_id) for task in self.active_tasks(chat_id))
 
     def _worker(self):
         while True:
             task = self.task_queue.get()
-
-            with self.lock:
-                self.active_count += 1
-
             try:
                 if task.cancel_event.is_set():
                     continue
@@ -113,108 +107,84 @@ class DownloadManager:
                 task.status = "downloading"
                 task.started_at = time.time()
                 task.stage_started_at = task.started_at
-                self._download_and_send_task(task)
+                handle_download_task(task, self.bot, config.TEMP_DIR)
 
                 if not task.cancel_event.is_set():
                     task.status = "completed"
-                    task.completed_at = time.time()
-
             except Exception as exc:
-                logger.exception("Ошибка при выполнении задачи %s: %s", task.task_id, exc)
+                # Причину с traceback уже записал handle_download_task.
+                logger.error("Задача %s не выполнена: %s", task.task_id, exc)
                 task.status = "failed"
                 task.error = str(exc)
-
             finally:
                 with self.lock:
-                    self.active_count -= 1
                     self.tasks.pop(task.task_id, None)
                 self.task_queue.task_done()
 
-    def _download_and_send_task(self, task):
-        from .download_handler import handle_download_task
-
-        handle_download_task(task, self.bot, config.TEMP_DIR)
-
     def _status_updater(self):
         while True:
-            try:
-                with self.lock:
-                    active_tasks = {
-                        task_id: task
-                        for task_id, task in self.tasks.items()
-                        if task.status == "downloading"
-                        and task.progress < 1.0
-                        and not task.silent_mode
-                    }
+            with self.lock:
+                running = [
+                    task
+                    for task in self.tasks.values()
+                    if task.status == "downloading" and 0 < task.progress < 1.0 and not task.silent_mode
+                ]
+            for task in running:
+                try:
+                    self.bot.edit_rich_message_text(render_progress(task), task.chat_id, task.message_id)
+                except Exception as exc:
+                    logger.debug("Ошибка при обновлении статуса задачи %s: %s", task.task_id, exc)
+            time.sleep(_STATUS_INTERVAL)
 
-                for task_id, task in active_tasks.items():
-                    try:
-                        if task.progress > 0 and task.progress < 1.0:
-                            ui_manager = get_ui_manager()
-                            progress_bar = ui_manager.create_progress_bar(task.progress)
-                            is_upload = task.stage == "upload"
-                            stage_started_at = task.stage_started_at or task.started_at
 
-                            if stage_started_at and task.progress > 0.05:
-                                elapsed = time.time() - stage_started_at
-                                total_estimated = elapsed / task.progress
-                                remaining = total_estimated - elapsed
-                                if remaining > 0:
-                                    remaining_str = i18n.get(task.chat_id, "status_time_left", time=self._format_time(remaining, task.chat_id))
-                                else:
-                                    remaining_str = ""
-                            else:
-                                remaining_str = ""
+def format_time(seconds: float, chat_id) -> str:
+    if seconds < 60:
+        return i18n.get(chat_id, "time_sec", t=f"{seconds:.0f}")
+    if seconds < 3600:
+        return i18n.get(chat_id, "time_min", t=f"{seconds / 60:.1f}")
+    return i18n.get(chat_id, "time_hr", t=f"{seconds / 3600:.1f}")
 
-                            speed = task.speed_bytes_per_sec
-                            speed_line = (
-                                f"{format_file_size(speed)}/s"
-                                if speed and speed > 0
-                                else ""
-                            )
 
-                            fallback_title = (
-                                i18n.get(task.chat_id, "status_uploading_title")
-                                if is_upload
-                                else i18n.get(task.chat_id, "status_downloading")
-                            )
-                            title = html.escape(task.info.get("title") or fallback_title)
-                            stage_icon = "⬆️" if is_upload else "⬇️"
+def progress_lines(task) -> list[str]:
+    """Bar and speed of a running task."""
+    lines = [get_ui_manager().create_progress_bar(task.progress)]
+    if task.speed_bytes_per_sec and task.speed_bytes_per_sec > 0:
+        lines.append(f"{format_file_size(task.speed_bytes_per_sec)}/s")
+    return lines
 
-                            lines = [progress_bar]
-                            if speed_line:
-                                lines.append(speed_line)
-                            lines.append(
-                                remaining_str if remaining_str else i18n.get(task.chat_id, 'status_time_calculating')
-                            )
-                            if not is_upload:
-                                lines.append("")
-                                lines.append(i18n.get(task.chat_id, "status_send_after_process"))
 
-                            cancel_button = ui_manager.format_rich_button_row([
-                                {"text": i18n.get(task.chat_id, "btn_cancel"), "callback_data": f"task_cancel_{task_id}", "style": "danger"},
-                            ])
-                            self.bot.edit_rich_message_text(
-                                ui_manager.format_rich_panel(
-                                    title,
-                                    lines,
-                                    icon=stage_icon,
-                                ) + cancel_button,
-                                task.chat_id,
-                                task.message_id,
-                            )
-                    except Exception as exc:
-                        logger.debug("Ошибка при обновлении статуса задачи %s: %s", task_id, exc)
+def seconds_left(task) -> float | None:
+    """Estimate for the current stage; None while it is too early to tell."""
+    stage_started_at = task.stage_started_at or task.started_at
+    if not stage_started_at or task.progress <= 0.05:
+        return None
+    elapsed = time.time() - stage_started_at
+    return elapsed / task.progress - elapsed
 
-            except Exception as exc:
-                logger.error("Ошибка в потоке обновления статуса: %s", exc)
 
-            time.sleep(2)
+def render_progress(task) -> str:
+    chat_id = task.chat_id
+    is_upload = task.stage == "upload"
+    stage_title = i18n.get(chat_id, "status_uploading_title" if is_upload else "status_downloading")
 
-    @staticmethod
-    def _format_time(seconds, chat_id=0):
-        if seconds < 60:
-            return i18n.get(chat_id, "time_sec", t=f"{seconds:.0f}")
-        if seconds < 3600:
-            return i18n.get(chat_id, "time_min", t=f"{seconds / 60:.1f}")
-        return i18n.get(chat_id, "time_hr", t=f"{seconds / 3600:.1f}")
+    lines = progress_lines(task)
+    remaining = seconds_left(task)
+    if remaining and remaining > 0:
+        lines.append(i18n.get(chat_id, "status_time_left", time=format_time(remaining, chat_id)))
+    else:
+        lines.append(i18n.get(chat_id, "status_time_calculating"))
+    if not is_upload:
+        lines.append(i18n.get(chat_id, "status_send_after_process"))
+
+    ui_manager = get_ui_manager()
+    return ui_manager.format_rich_panel(
+        html.escape(task.info.get("title") or stage_title),
+        lines,
+        icon="⬆️" if is_upload else "⬇️",
+    ) + ui_manager.format_rich_button_row([
+        {
+            "text": i18n.get(chat_id, "btn_cancel"),
+            "callback_data": f"task_cancel_{task.task_id}",
+            "style": "danger",
+        },
+    ])

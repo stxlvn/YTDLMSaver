@@ -6,15 +6,15 @@ from urllib.parse import urlsplit, urlunsplit
 from aiogram import Router
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import (
-    CallbackQuery,
-    InputRichMessage,
-    Message,
-    ReplyParameters,
-)
-from .download_processing import extract_video_info as _extract_video_info, handle_group_download as _handle_group_download
-from ..utils.ui_manager import get_ui_manager
+from aiogram.types import CallbackQuery, Message
+
+from ..core.formats import DEFAULT_ACTIONS, get_available_actions
+from ..core.tiktok_photo_handler import is_tiktok_photo_url
+from ..core.video_info import fetch_video_info
 from ..utils.i18n import i18n
+from ..utils.ui_manager import get_ui_manager
+from .common import delete_or_replace, edit_rich, reply_rich
+from .download_processing import extract_video_info as _extract_video_info, handle_group_download as _handle_group_download
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +46,12 @@ def _topic_id(obj) -> int | None:
         return getattr(msg, "message_thread_id", None)
     return None
 
+def _fits_actions(height: int, actions: list[str]) -> bool:
+    if height > 720:
+        return "best" in actions
+    return ("medium" if height > 480 else "low") in actions
+
+
 def get_markup_builder(chat_id):
     # Кнопки встроены в тело Rich-сообщения через <tg-button-row>
     # (Bot API 10.3+), а не отдельной клавиатурой через reply_markup -
@@ -53,46 +59,56 @@ def get_markup_builder(chat_id):
     ui_manager = get_ui_manager()
 
     def builder(message_id, info, resolutions):
+        def button(key: str, action: str, style: str = "primary", **params) -> dict:
+            return {
+                "text": i18n.get(chat_id, key, **params),
+                "callback_data": f"dl_{action}_{message_id}",
+                "style": style,
+            }
+
         url = info.get("webpage_url") or info.get("original_url")
-        available_actions = ["best", "medium", "low", "audio", "gif"]
+        actions = list(DEFAULT_ACTIONS)
         if url:
-            try:
-                from src.core.download_handler import get_available_actions_optimized
-                optimized_actions, optimized_info = get_available_actions_optimized(url)
-                available_actions = optimized_actions
-                if optimized_info:
-                    info = optimized_info
-            except Exception: pass
+            actions, full_info = get_available_actions(url)
+            info = full_info or info
 
-        formats = info.get("formats", []) if info else []
-        if any(f and f.get("height", 0) >= 2160 for f in formats if f and f.get("vcodec") != "none") and "best" in available_actions:
-            available_actions.remove("best")
-
-        filtered_res = {h: d for h, d in resolutions.items() if not (h > 720 and "best" not in available_actions) and not (h > 480 and h <= 720 and "medium" not in available_actions) and not (h <= 480 and "low" not in available_actions)}
+        heights = [
+            item.get("height") or 0 for item in info.get("formats") or [] if item and item.get("vcodec") != "none"
+        ]
+        if max(heights, default=0) >= 2160 and "best" in actions:
+            actions.remove("best")
 
         rows = []
-        is_yt = "youtube" in str(info.get("extractor_key") or "").lower() or "youtu" in str(url).lower()
-        if is_yt and filtered_res:
-            pref = [4320, 2160, 1440, 1080, 720, 480, 360]
-            av = [h for h in pref if h in filtered_res]
-            ex = [h for h in sorted(filtered_res.keys(), reverse=True) if h not in av]
-            btns = [{"text": i18n.get(chat_id, "btn_res", height=h), "callback_data": f"dl_res_{h}_{message_id}", "style": "primary"} for h in (av + ex)[:6]]
-            rows.extend([btns[i:i+2] for i in range(0, len(btns), 2)])
+        is_youtube = "youtube" in str(info.get("extractor_key") or "").lower() or "youtu" in str(url).lower()
+        offered = [height for height in resolutions if _fits_actions(height, actions)]
+        if is_youtube and offered:
+            # Сначала привычные разрешения, затем нестандартные.
+            common = [height for height in (4320, 2160, 1440, 1080, 720, 480, 360) if height in offered]
+            other = sorted(set(offered) - set(common), reverse=True)
+            buttons = [button("btn_res", f"res_{height}", height=height) for height in (common + other)[:6]]
+            rows.extend(buttons[i:i + 2] for i in range(0, len(buttons), 2))
         else:
-            fb = []
-            if "best" in available_actions: fb.append([{"text": i18n.get(chat_id, "btn_max"), "callback_data": f"dl_best_{message_id}", "style": "primary"}])
-            ml = []
-            if "medium" in available_actions: ml.append({"text": i18n.get(chat_id, "btn_720"), "callback_data": f"dl_medium_{message_id}", "style": "primary"})
-            if "low" in available_actions: ml.append({"text": i18n.get(chat_id, "btn_480"), "callback_data": f"dl_low_{message_id}", "style": "primary"})
-            if ml: fb.append(ml)
-            rows.extend(fb)
+            if "best" in actions:
+                rows.append([button("btn_max", "best")])
+            rows.append([
+                button("btn_res", action, height=height)
+                for action, height in (("medium", 720), ("low", 480))
+                if action in actions
+            ])
 
-        if "audio" in available_actions: rows.append([{"text": i18n.get(chat_id, "btn_audio"), "callback_data": f"dl_audio_{message_id}", "style": "primary"}])
-        if info.get("duration", 999) <= 30 and "gif" in available_actions: rows.append([{"text": i18n.get(chat_id, "btn_gif"), "callback_data": f"dl_gif_{message_id}", "style": "primary"}])
-        if info.get("subtitles") or info.get("automatic_captions"): rows.append([{"text": i18n.get(chat_id, "btn_subs"), "callback_data": f"dl_subtitles_{message_id}", "style": "primary"}])
-        if info.get("thumbnail"): rows.append([{"text": i18n.get(chat_id, "btn_thumb"), "callback_data": f"dl_thumbnail_{message_id}", "style": "success"}])
-        rows.append([{"text": i18n.get(chat_id, "btn_cancel"), "callback_data": f"cancel_{message_id}", "style": "danger"}])
-        return "".join(ui_manager.format_rich_button_row(row) for row in rows)
+        if "audio" in actions:
+            rows.append([button("btn_audio", "audio")])
+        if "gif" in actions and (info.get("duration") or 999) <= 30:
+            rows.append([button("btn_gif", "gif")])
+        if info.get("subtitles") or info.get("automatic_captions"):
+            rows.append([button("btn_subs", "subtitles")])
+        if info.get("thumbnail"):
+            rows.append([button("btn_thumb", "thumbnail", style="success")])
+        rows.append([
+            {"text": i18n.get(chat_id, "btn_cancel"), "callback_data": f"cancel_{message_id}", "style": "danger"}
+        ])
+        return "".join(ui_manager.format_rich_button_row(row) for row in rows if row)
+
     return builder
 
 
@@ -269,11 +285,11 @@ def register_download_handlers(router: Router, sync_bot):
     ui_manager = get_ui_manager()
     video_info_cache = _SelectionCache()
 
-    async def _reply_rich(message: Message, html_content: str, **kwargs):
-        rich = InputRichMessage(html=html_content)
-        return await message.bot.send_rich_message(
-            message.chat.id, rich, reply_parameters=ReplyParameters(message_id=message.message_id), **kwargs
-        )
+    async def _reply_panel(message: Message, title_key: str, description_key: str, icon: str) -> Message:
+        chat_id = message.chat.id
+        return await reply_rich(message, ui_manager.format_rich_panel(
+            i18n.get(chat_id, title_key), [i18n.get(chat_id, description_key)], icon=icon
+        ))
 
     async def process_url_message(message: Message, state: FSMContext):
         if message.from_user and message.from_user.is_bot: return
@@ -288,12 +304,11 @@ def register_download_handlers(router: Router, sync_bot):
         thread_id = _topic_id(message)
         if not url:
             if message.chat.type == "private":
-                await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "err_url_title"), [i18n.get(chat_id, "err_url_desc")], icon="🔗"))
+                await _reply_panel(message, "err_url_title", "err_url_desc", "🔗")
             return
 
         is_ig = "instagram.com/p/" in url.lower()
-        from ..core.tiktok_photo_handler import is_tiktok_photo_url
-        is_tt = is_tiktok_photo_url(url) or ('tiktok.com' in url.lower() and '/photo/' in url.lower())
+        is_tt = is_tiktok_photo_url(url)
 
         if message.chat.type in {"group", "supergroup"} and not is_tt and not is_ig:
             logger.info("Получена ссылка в группе %s: %s", chat_id, url)
@@ -301,12 +316,11 @@ def register_download_handlers(router: Router, sync_bot):
             return
 
         if is_tt or is_ig:
-            if is_tt and '/photo/' in url.lower(): url = re.sub(r'/photo/', '/video/', url, flags=re.IGNORECASE)
-            s_msg = await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "status_photo_title"), [i18n.get(chat_id, "status_photo_desc")], icon="🖼️"))
+            if is_tt: url = re.sub(r'/photo/', '/video/', url, flags=re.IGNORECASE)
+            s_msg = await _reply_panel(message, "status_photo_title", "status_photo_desc", "🖼️")
 
             # Фоновый сбор оригинального текста для картинок перед стартом загрузки
             def _bg_photo_task():
-                from src.core.video_info import fetch_video_info
                 info = fetch_video_info(url) or {}
                 _download_manager.add_task(
                     url=url,
@@ -322,60 +336,46 @@ def register_download_handlers(router: Router, sync_bot):
             return
 
         if any(x in url.lower() for x in ['tiktok.com', 'instagram.com/reel', 'youtube.com/shorts', 'youtu.be/shorts']):
-            s_msg = await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "status_fast_title"), [i18n.get(chat_id, "status_fast_desc")], icon="⚡"))
+            s_msg = await _reply_panel(message, "status_fast_title", "status_fast_desc", "⚡")
             _download_manager.add_task(url=url, chat_id=chat_id, message_id=s_msg.message_id, info={"title": "", "duration": None}, action="best", reply_to_id=message.message_id, message_thread_id=thread_id)
             return
 
-        s_msg = await _reply_rich(message, ui_manager.format_rich_panel(i18n.get(chat_id, "status_search_title"), [i18n.get(chat_id, "status_search_desc")], icon="🔍"))
+        s_msg = await _reply_panel(message, "status_search_title", "status_search_desc", "🔍")
         _run_background_thread(_extract_video_info, sync_bot, chat_id, message.message_id, url, s_msg.message_id, video_info_cache, label=f"video_info:{chat_id}:{message.message_id}", download_manager=_download_manager, build_download_markup=get_markup_builder(chat_id), message_thread_id=thread_id)
 
     async def handle_download(call: CallbackQuery):
         parts = call.data.split("_")
         action, orig_id = parts[1], int(parts[-1])
         chat_id = call.message.chat.id
-        cache_key = (chat_id, orig_id)
-        if cache_key not in video_info_cache: return await call.answer(i18n.get(chat_id, "err_expired"))
-        dl_info = video_info_cache[cache_key]
+        dl_info = video_info_cache.pop((chat_id, orig_id), None)
+        if dl_info is None: return await call.answer(i18n.get(chat_id, "err_expired"))
         await call.answer(i18n.get(chat_id, "status_add_queue_alert"))
-        await call.message.edit_text(rich_message=InputRichMessage(html=ui_manager.format_rich_panel(i18n.get(chat_id, "status_add_queue_title"), [i18n.get(chat_id, "status_add_queue_desc")], icon="📥")))
+        await edit_rich(call, ui_manager.format_rich_panel(
+            i18n.get(chat_id, "status_add_queue_title"), [i18n.get(chat_id, "status_add_queue_desc")], icon="📥"
+        ))
         _download_manager.add_task(url=dl_info["url"], chat_id=chat_id, message_id=call.message.message_id, info=dl_info["info"], action=action, format_param=int(parts[2]) if action == "res" else None, message_thread_id=dl_info.get("thread_id") or _topic_id(call.message))
-        video_info_cache.pop(cache_key, None)
 
     async def handle_cancel_all(call: CallbackQuery):
         chat_id = call.message.chat.id
-        with _download_manager.lock:
-            user_tasks = {tid: t for tid, t in _download_manager.tasks.items() if t.chat_id == chat_id and t.status in {"downloading", "pending"}}
-        if not user_tasks: return await call.answer(i18n.get(chat_id, "status_no_active"))
-        cc = sum(1 for tid in user_tasks if _download_manager.cancel_task(tid))
-        await call.answer(i18n.get(chat_id, "status_cancelled_count", count=cc))
-        await call.message.edit_text(rich_message=InputRichMessage(html=ui_manager.format_rich_panel(i18n.get(chat_id, "status_cancelled"), [i18n.get(chat_id, "status_cancelled_count", count=cc), i18n.get(chat_id, "status_can_start_new")], icon="✅")))
+        cancelled = _download_manager.cancel_all(chat_id)
+        if not cancelled: return await call.answer(i18n.get(chat_id, "status_no_active"))
+        summary = i18n.get(chat_id, "status_cancelled_count", count=cancelled)
+        await call.answer(summary)
+        await edit_rich(call, ui_manager.format_rich_panel(
+            i18n.get(chat_id, "status_cancelled"), [summary, i18n.get(chat_id, "status_can_start_new")], icon="✅"
+        ))
 
     async def handle_cancel(call: CallbackQuery):
         await call.answer()
-        try:
-            video_info_cache.pop((call.message.chat.id, int(call.data.rsplit("_", 1)[-1])), None)
-        except (ValueError, AttributeError):
-            pass
-        try:
-            await call.message.delete()
-        except Exception:
-            try:
-                await call.message.edit_text(rich_message=InputRichMessage(html=ui_manager.format_rich_panel("Отменено", icon="✕")))
-            except Exception:
-                pass
+        chat_id = call.message.chat.id
+        video_info_cache.pop((chat_id, int(call.data.rsplit("_", 1)[-1])), None)
+        await delete_or_replace(call, i18n.get(chat_id, "status_selection_cancelled"))
 
     async def handle_task_cancel(call: CallbackQuery):
         chat_id = call.message.chat.id
-        task_id = call.data.split("task_cancel_", 1)[-1]
-        cancelled = _download_manager.cancel_task(task_id)
-        await call.answer(i18n.get(chat_id, "status_cancelled_count", count=1 if cancelled else 0))
-        try:
-            await call.message.delete()
-        except Exception:
-            try:
-                await call.message.edit_text(rich_message=InputRichMessage(html=ui_manager.format_rich_panel(i18n.get(chat_id, "status_cancelled"), icon="✕")))
-            except Exception:
-                pass
+        cancelled = _download_manager.cancel_task(call.data.removeprefix("task_cancel_"))
+        await call.answer(i18n.get(chat_id, "status_cancelled_count", count=int(cancelled)))
+        await delete_or_replace(call, i18n.get(chat_id, "status_cancelled"))
 
     router.message.register(process_url_message, StateFilter(None), lambda m: bool((m.text or m.caption) and not (m.text or m.caption or "").strip().startswith("/")))
     router.callback_query.register(handle_download, lambda c: bool(c.data and c.data.startswith("dl_")))
